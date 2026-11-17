@@ -3,6 +3,7 @@ package pkgregistry
 import (
 	"fmt"
 	"os/exec"
+	"strings"
 )
 
 // Backend describes a package manager registry entry. pack and extra both
@@ -223,6 +224,24 @@ func ParseFlagsExt(args []string) (pkgs []string, f Flags) {
 		}
 	}
 	return
+}
+
+// ParseOperands is ParseFlagsExt plus operand validation, for call sites that
+// place the returned package names directly into a privileged manager's
+// target list (the alps install sinks). ParseFlagsExt itself cannot reject:
+// its signature is re-exported unchanged by the pack and extra facades, and
+// the generic pass-through forwards dash-prefixed args deliberately, pinned
+// behind a "--" separator. The rejection therefore lives where operands are
+// expected, so no install path can forward a dash-prefixed operand into a
+// root package-manager command.
+func ParseOperands(args []string) (pkgs []string, f Flags, err error) {
+	pkgs, f = ParseFlagsExt(args)
+	for _, p := range pkgs {
+		if strings.HasPrefix(p, "-") {
+			return nil, f, fmt.Errorf("invalid operand %q: package names must not start with '-'", p)
+		}
+	}
+	return pkgs, f, nil
 }
 
 // BuildExtraFlags assembles the extra flags slice to append to a backend

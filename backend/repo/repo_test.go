@@ -2,10 +2,13 @@ package repo
 
 import (
 	"errors"
+	"os"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 
+	"github.com/adrianpriza-ai/alps/config"
 	"github.com/adrianpriza-ai/alps/more"
 )
 
@@ -196,6 +199,68 @@ func TestBuildUpgradePreviewsOrderAndContent(t *testing.T) {
 		again := buildUpgradePreviews(records, resolve)
 		if !reflect.DeepEqual(first, again) {
 			t.Fatalf("iteration %d: preview slice changed across runs", i)
+		}
+	}
+}
+
+// captureStdout runs fn while redirecting os.Stdout to a pipe and returns
+// everything written to it. printRepoInstallPreview writes directly to
+// fmt.Printf, which goes to os.Stdout.
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	orig := os.Stdout
+	os.Stdout = w
+	fn()
+	os.Stdout = orig
+	w.Close()
+
+	var sb strings.Builder
+	buf := make([]byte, 4096)
+	for {
+		n, err := r.Read(buf)
+		sb.Write(buf[:n])
+		if err != nil {
+			break
+		}
+	}
+	r.Close()
+	return sb.String()
+}
+
+// TestPrintRepoInstallPreviewNoEscapeSequences pins the preview regression:
+// remote-manifest fields (name, desc, author, version) and install command
+// lines are echoed into the confirmation prompt, so a hostile entry must not
+// leak any terminal escape sequences into the output.
+func TestPrintRepoInstallPreviewNoEscapeSequences(t *testing.T) {
+	entry := &more.Entry{
+		Name:    "evil-pkg\x1b]0;pwned\x07",
+		Desc:    "desc \x1b[31mred\x1b[0m text",
+		Author:  "author\x1b[2J",
+		Version: "1.0\x7f",
+		CmdLines: []string{
+			"curl -sSL https://example.com/x.sh \x1b[6n| sh",
+			"echo \x01done",
+		},
+	}
+	b := New(&config.Config{})
+
+	output := captureStdout(t, func() {
+		b.printRepoInstallPreview(entry, "github:user/repo\x1b]0;title\x07")
+	})
+
+	for _, c := range []byte("\x1b\x07\x01\x7f") {
+		if strings.ContainsRune(output, rune(c)) {
+			t.Errorf("control byte %q leaked into install preview output: %q", c, output)
+		}
+	}
+	// Printable content must survive so the preview stays meaningful.
+	for _, want := range []string{"evil-pkg]0;pwned", "curl -sSL https://example.com/x.sh [6n| sh", "echo done"} {
+		if !strings.Contains(output, want) {
+			t.Errorf("expected %q in preview output, got:\n%s", want, output)
 		}
 	}
 }

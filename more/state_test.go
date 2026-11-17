@@ -439,3 +439,68 @@ func TestLockTimeout(t *testing.T) {
 		t.Errorf("lock acquisition took too long: %v", elapsed)
 	}
 }
+
+// TestAcquireInstalledLockReadOnlyRetry verifies that an existing canonical
+// lock the current user cannot open read-write (root seeded it 0644) is still
+// locked: the read-write open fails with EACCES and openAndLockFile retries
+// with a plain read-only fd, which flock(2) grants an exclusive lock on. That
+// keeps root and non-root writers excluding each other on the same lock
+// instead of silently splitting onto per-user locks. (As root the O_RDWR open
+// succeeds outright, so the retry path only runs when the tests run
+// unprivileged; either way the canonical lock must be the one acquired.)
+func TestAcquireInstalledLockReadOnlyRetry(t *testing.T) {
+	tmpDir := redirectInstalledFile(t)
+	lockPath := filepath.Join(tmpDir, "installed.json.lock")
+	if err := os.WriteFile(lockPath, nil, 0644); err != nil {
+		t.Fatalf("failed to create lock file: %v", err)
+	}
+	if err := os.Chmod(lockPath, 0444); err != nil {
+		t.Fatalf("failed to chmod lock file read-only: %v", err)
+	}
+
+	lock, err := acquireInstalledLock()
+	if err != nil {
+		t.Fatalf("acquireInstalledLock failed: %v", err)
+	}
+	defer lock.Close()
+
+	if lock.Name() != lockPath {
+		t.Errorf("acquireInstalledLock = %q; want canonical lock %q (must not fall back to a per-user lock)", lock.Name(), lockPath)
+	}
+}
+
+// TestAcquireInstalledLockFallsBackWhenUnopenable verifies the last-resort
+// user-cache fallback: when the canonical lock cannot be opened at all and
+// even the privileged seed fails, acquireInstalledLock locks
+// $HOME/.cache/alps/installed.json.lock instead of failing every state write.
+// "Cannot be opened at all" is simulated by making the parent of the
+// canonical lock a regular file — both the direct open and the privileged
+// seed then fail deterministically (ENOTDIR), without the test invoking sudo
+// (an unwritable but empty directory would be repaired by the seed path).
+// The failed seed attempt may still print a sudo warning to stderr; that is
+// the privileged channel refusing, not the test.
+func TestAcquireInstalledLockFallsBackWhenUnopenable(t *testing.T) {
+	tmpDir := t.TempDir()
+	blocker := filepath.Join(tmpDir, "blocker")
+	if err := os.WriteFile(blocker, nil, 0644); err != nil {
+		t.Fatalf("failed to create blocker file: %v", err)
+	}
+
+	old := installedFileOverride
+	installedFileOverride = filepath.Join(blocker, "installed.json")
+	t.Cleanup(func() { installedFileOverride = old })
+
+	fakeHome := filepath.Join(tmpDir, "home")
+	t.Setenv("HOME", fakeHome)
+
+	lock, err := acquireInstalledLock()
+	if err != nil {
+		t.Fatalf("acquireInstalledLock failed: %v", err)
+	}
+	defer lock.Close()
+
+	want := filepath.Join(fakeHome, ".cache", "alps", "installed.json.lock")
+	if lock.Name() != want {
+		t.Errorf("acquireInstalledLock = %q; want user-cache fallback %q", lock.Name(), want)
+	}
+}

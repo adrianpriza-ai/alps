@@ -64,6 +64,30 @@ func TestUnsatisfiedDepsFailsClosedWhenPacmanMissing(t *testing.T) {
 	}
 }
 
+// TestPkgInstalledAndInPacmanRepoUseDashDash verifies that the pacman probes
+// pass `--` before the package name, so a remote-supplied name can never be
+// parsed as a pacman option (matching the other probes hardened in fa53851).
+func TestPkgInstalledAndInPacmanRepoUseDashDash(t *testing.T) {
+	argsFile := installStubPacman(t, 0) // exit 0: every probe succeeds
+
+	if !pkgInstalled("foo") {
+		t.Error("pkgInstalled(foo) = false, want true (stub exits 0)")
+	}
+	if !inPacmanRepo("foo") {
+		t.Error("inPacmanRepo(foo) = false, want true (stub exits 0)")
+	}
+
+	data, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("stub pacman recorded no args: %v", err)
+	}
+	args := strings.Split(strings.TrimSpace(string(data)), "\n")
+	want := []string{"-Qq", "--", "foo", "-Si", "--", "foo"}
+	if !reflect.DeepEqual(args, want) {
+		t.Errorf("pacman argv = %v, want %v", args, want)
+	}
+}
+
 // TestVercmpEqual verifies that identical versions return 0 (equal).
 func TestVercmpEqual(t *testing.T) {
 	tests := []struct {

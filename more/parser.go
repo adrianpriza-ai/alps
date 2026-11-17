@@ -151,6 +151,9 @@ var AfterEnvMacros = map[string]bool{
 //     are executed by Go with Go-level process privileges during manifest execution.
 //   - Plain shell commands placed into temp scripts are wrapped in fakeroot when running under strict safety
 //     (install/upgrade on Linux as non-root), and any inner sudo/doas/pkexec commands are stripped by stripSudo.
+//     A line whose escalation survives stripping in some other spelling (env/command wrappers, quoted or
+//     escaped names, absolute paths, command substitution, ...) is rejected outright instead, for installs
+//     and removals alike.
 func Filter(lines []string, ctx *MacroContext, op platform.OperationType) (*ExecutionManifest, error) {
 	manifest := &ExecutionManifest{
 		BuildEnv: []string{},
@@ -173,7 +176,8 @@ func shouldStripEscalation(op platform.OperationType, ctx *MacroContext) bool {
 	// Installs/upgrades keep the build unprivileged and route installs through
 	// typed macros. Remove/purge lines are escalated wholesale (after_env with
 	// sudo), so their redundant inner sudo/doas/pkexec is stripped too instead
-	// of being handed to the shell verbatim.
+	// of being handed to the shell verbatim — and rejected outright when the
+	// stripping would leave an escalation invocation behind.
 	return op == platform.OperationInstall || op == platform.OperationUpgrade ||
 		isRemovalOp(op)
 }
@@ -226,7 +230,10 @@ func processLines(lines []string, stripEsc bool, manifest *ExecutionManifest, op
 				}
 			}
 		} else {
-			processedLine := processShellCommand(line, stripEsc)
+			processedLine, err := processShellCommand(line, stripEsc)
+			if err != nil {
+				return nil, err
+			}
 			if processedLine != "" {
 				currentBuffer = append(currentBuffer, processedLine)
 			}
@@ -301,13 +308,64 @@ func dropSkippedMacros(commands []string, op platform.OperationType) []string {
 	return kept
 }
 
-// processShellCommand processes a plain shell command
-func processShellCommand(line string, stripEsc bool) string {
+// processShellCommand processes a plain shell command. With stripEsc (strict
+// mode), a line that still invokes a privilege-escalation command after every
+// spelling is considered is rejected instead of stripped: the prefix denylist
+// cannot enumerate every spelling a manifest could hide an escalation in, so
+// anything suspicious fails the operation rather than passing through.
+func processShellCommand(line string, stripEsc bool) (string, error) {
 	line = stripUnknownTokens(line)
 	if stripEsc {
+		if containsPrivEscInvocation(line) || endsInLineContinuation(line) {
+			return "", fmt.Errorf("strict mode: refusing privilege-escalating manifest line %q", line)
+		}
 		line = stripSudo(line)
 	}
-	return line
+	return line, nil
+}
+
+// privEscNameRe matches the names of privilege-escalation commands anywhere in
+// a line. Token boundaries are verified separately in privEscTokenBoundary
+// because RE2 has no look-around to assert them in the pattern itself.
+var privEscNameRe = regexp.MustCompile(`sudo|doas|pkexec|su`)
+
+// privEscTokenChars are the characters that extend an escalation command name
+// into a larger identifier (sudoers, pkexec-bin, gsudo) and therefore must not
+// sit directly before or after a match. Shell punctuation, whitespace, quotes,
+// escapes, and path separators all count as token boundaries, which is what
+// makes absolute paths like /bin/sudo, quoted ('sudo') and escaped (\sudo)
+// names, post-& positions, and command substitution ($(sudo ...)) match.
+func privEscTokenChar(c byte) bool {
+	return c == '_' || c == '-' || c == '.' || c == '@' || c == '%' || c == '+' ||
+		(c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+// containsPrivEscInvocation reports whether a manifest line invokes a
+// privilege-escalation command (sudo, doas, pkexec, su) at a token boundary.
+// stripPrivEsc only rewrites known prefixes, so it silently passes live
+// escalations hidden in other spellings — env/command wrappers, quoted or
+// escaped names, absolute paths like /bin/sudo, post-& positions, and command
+// substitution. Matching is deliberately suspicious (no full shell parsing):
+// the escalation name anywhere at a token boundary counts, even inside quotes.
+func containsPrivEscInvocation(line string) bool {
+	for _, loc := range privEscNameRe.FindAllStringIndex(line, -1) {
+		if loc[0] > 0 && privEscTokenChar(line[loc[0]-1]) {
+			continue
+		}
+		if loc[1] < len(line) && privEscTokenChar(line[loc[1]]) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// endsInLineContinuation reports whether a line ends in a backslash
+// continuation. The shell joins the next physical line onto this one, and the
+// per-line checks below never see the joined text, so a continuation line
+// cannot be analyzed — fail closed on it.
+func endsInLineContinuation(line string) bool {
+	return strings.HasSuffix(strings.TrimRight(line, " \t"), "\\")
 }
 
 // expandPlaceholders expands known placeholder tokens in a line.

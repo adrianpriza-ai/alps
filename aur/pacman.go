@@ -42,8 +42,10 @@ func checkRequirements(needGit, needBaseDevel bool) error {
 }
 
 // pkgInstalled reports whether a package is registered in the pacman DB.
+// `--` separates the query from the name: names can come from remote dep
+// trees and must never be parsed as pacman options.
 func pkgInstalled(name string) bool {
-	return exec.Command("pacman", "-Qq", name).Run() == nil
+	return exec.Command("pacman", "-Qq", "--", name).Run() == nil
 }
 
 // hasInPath reports whether a binary is reachable via PATH.
@@ -418,8 +420,11 @@ func vercmpFallback(a, b string) int {
 	return compareVersions(a, b)
 }
 
+// inPacmanRepo reports whether name exists in the official repositories.
+// `--` separates the query from the name: dep names come from remote
+// responses and must never be parsed as pacman options.
 func inPacmanRepo(name string) bool {
-	return exec.Command("pacman", "-Si", name).Run() == nil
+	return exec.Command("pacman", "-Si", "--", name).Run() == nil
 }
 
 // Remove removes a package via pacman. It tries plain removal first;

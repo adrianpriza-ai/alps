@@ -14,6 +14,7 @@ import (
 
 	"github.com/adrianpriza-ai/alps/config"
 	"github.com/adrianpriza-ai/alps/priv"
+	"github.com/adrianpriza-ai/alps/ui"
 )
 
 // Install - AUR install pipeline (helper or built-in)
@@ -107,7 +108,10 @@ func installWithHelper(helper string, pkgNames []string) error {
 		return fmt.Errorf("refusing to run %s as root: AUR helpers build PKGBUILDs unprivileged; run alps without sudo or let the built-in AUR backend handle it", helper)
 	}
 	cmd := exec.Command(helper, args...)
-	cmd.Env = append(os.Environ(), "TERM=xterm-256color")
+	// The helper runs makepkg on untrusted PKGBUILDs, so it gets the same
+	// sanitized environment as the built-in build path — full inheritance
+	// would leak secrets (GITHUB_TOKEN, AWS_*) into PKGBUILD execution.
+	cmd.Env = append(safeMakepkgEnv(), "TERM=xterm-256color")
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	cmd.Stdin = os.Stdin
@@ -182,6 +186,13 @@ func resolveDepTree(pkg *Package, visited map[string]bool, ordered *[]*Package, 
 	for _, dep := range unsatisfiedDeps(allDeps) {
 		name := stripVerConstraint(dep)
 
+		// Dep names come from remote responses and reach pacman probes
+		// before any other gate, so validate before the name becomes a
+		// pacman operand.
+		if err := validatePkgName(name); err != nil {
+			return fmt.Errorf("dep %q required by %s: %w", name, pkg.Name, err)
+		}
+
 		if visited[name] {
 			continue
 		}
@@ -200,7 +211,8 @@ func resolveDepTree(pkg *Package, visited map[string]bool, ordered *[]*Package, 
 			return fmt.Errorf("dep %q required by %s: %w", name, pkg.Name, err)
 		}
 
-		fmt.Printf("  %s  AUR dep: %s (required by %s)\n", warn, depPkg.Name, pkg.Name)
+		fmt.Printf("  %s  AUR dep: %s (required by %s)\n",
+			warn, ui.SanitizeRemote(depPkg.Name), ui.SanitizeRemote(pkg.Name))
 		if err := resolveDepTree(depPkg, visited, ordered, repoDeps, warn, cache); err != nil {
 			return err
 		}
@@ -228,7 +240,8 @@ func findAURPackage(name string) (*Package, error) {
 	}
 	fmt.Printf("\n  :: No exact AUR match for %q — select a provider:\n", name)
 	for i, p := range results[:limit] {
-		fmt.Printf("  %d) aur/%s %s — %s\n", i+1, p.Name, p.Version, p.Description)
+		fmt.Printf("  %d) aur/%s %s — %s\n",
+			i+1, ui.SanitizeRemote(p.Name), ui.SanitizeRemote(p.Version), ui.SanitizeRemote(p.Description))
 	}
 	fmt.Print("  0) abort\n  Choice: ")
 
@@ -243,7 +256,7 @@ func findAURPackage(name string) (*Package, error) {
 
 func printInstallSummary(plan *installPlan, warn string) {
 	if len(plan.RepoDeps) > 0 {
-		fmt.Printf("  :: Repo dependencies: %s\n", strings.Join(plan.RepoDeps, "  "))
+		fmt.Printf("  :: Repo dependencies: %s\n", ui.SanitizeRemote(strings.Join(plan.RepoDeps, "  ")))
 	}
 
 	fmt.Printf("\n  :: AUR packages to build (%d):\n", len(plan.AURPackages))
@@ -252,15 +265,15 @@ func printInstallSummary(plan *installPlan, warn string) {
 		if p.OutOfDate != 0 {
 			ood = " [out-of-date]"
 		}
-		fmt.Printf("  %d. aur/%s %s%s\n", i+1, p.Name, p.Version, ood)
+		fmt.Printf("  %d. aur/%s %s%s\n", i+1, ui.SanitizeRemote(p.Name), ui.SanitizeRemote(p.Version), ood)
 		if p.Description != "" {
-			fmt.Printf("     %s\n", p.Description)
+			fmt.Printf("     %s\n", ui.SanitizeRemote(p.Description))
 		}
 	}
 
 	for _, p := range plan.AURPackages {
 		if p.OutOfDate != 0 {
-			fmt.Printf("\n  %s  %s is flagged out-of-date\n", warn, p.Name)
+			fmt.Printf("\n  %s  %s is flagged out-of-date\n", warn, ui.SanitizeRemote(p.Name))
 		}
 	}
 }
@@ -357,7 +370,8 @@ func reviewPKGBUILDUpdate(pkgDir, oldHead, arrow string) (bool, error) {
 	}
 
 	fmt.Printf("\n  :: %s changed since your last build:\n", filepath.Base(pkgDir))
-	for _, line := range strings.Split(strings.TrimRight(string(statOut), "\n"), "\n") {
+	// The stat output carries hostile file names from the AUR repo.
+	for _, line := range strings.Split(strings.TrimRight(ui.SanitizeRemote(string(statOut)), "\n"), "\n") {
 		fmt.Printf("     %s\n", line)
 	}
 
@@ -369,20 +383,29 @@ func reviewPKGBUILDUpdate(pkgDir, oldHead, arrow string) (bool, error) {
 		return false, nil
 	}
 
-	cmd, err := unprivilegedCommand("git", "-C", pkgDir, "--no-pager", "diff", oldHead, "HEAD", "--", "PKGBUILD")
-	if err != nil {
-		return false, err
-	}
-	cmd.Env = safeMakepkgEnv()
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
+	if err := runPKGBUILDDiff(pkgDir, oldHead); err != nil {
 		// Shallow-clone pruning can drop the old snapshot; fall back to a
 		// full review rather than skipping the security gate entirely.
 		warnStderr("could not render PKGBUILD diff for %s: %v", filepath.Base(pkgDir), err)
 		return false, nil
 	}
 	return true, nil
+}
+
+// runPKGBUILDDiff streams `git diff oldHead HEAD -- PKGBUILD` to the terminal.
+// The diff body is hostile AUR content, so stdout goes through a sanitizing
+// writer that drops control bytes (ESC included) before they reach the
+// terminal. Stderr carries git's own diagnostics, not PKGBUILD content, so it
+// stays unfiltered.
+func runPKGBUILDDiff(pkgDir, oldHead string) error {
+	cmd, err := unprivilegedCommand("git", "-C", pkgDir, "--no-pager", "diff", oldHead, "HEAD", "--", "PKGBUILD")
+	if err != nil {
+		return err
+	}
+	cmd.Env = safeMakepkgEnv()
+	cmd.Stdout = ui.NewSanitizingWriter(os.Stdout)
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
 }
 
 // collectUserInputs gathers confirmations before building and returns the
@@ -734,7 +757,7 @@ func buildPackage(pkg *Package, pkgDir string, noConfirm bool, synced map[string
 		}
 	}
 
-	fmt.Printf("\n  %s building %s %s...\n\n", arrow, pkg.Name, pkg.Version)
+	fmt.Printf("\n  %s building %s %s...\n\n", arrow, ui.SanitizeRemote(pkg.Name), ui.SanitizeRemote(pkg.Version))
 	if err := priv.Invalidate(); err != nil {
 		warnStderr("failed to invalidate sudo credentials before makepkg: %v", err)
 	}
@@ -776,7 +799,8 @@ func buildAndInstall(pkg *Package, noConfirm bool, synced map[string]bool) (stri
 	}
 
 	if installedVer, satisfied := versionSatisfied(pkg); satisfied {
-		fmt.Printf("  %s  %s %s is already installed (satisfies %s)\n", ok, pkg.Name, installedVer, pkg.Version)
+		fmt.Printf("  %s  %s %s is already installed (satisfies %s)\n",
+			ok, ui.SanitizeRemote(pkg.Name), ui.SanitizeRemote(installedVer), ui.SanitizeRemote(pkg.Version))
 		return "", nil
 	}
 
@@ -792,7 +816,8 @@ func buildAndInstall(pkg *Package, noConfirm bool, synced map[string]bool) (stri
 	if len(cached) > 0 {
 		useCached := true
 		if !noConfirm {
-			fmt.Printf("\n  :: Found built package for aur/%s %s (%d archive(s))\n", pkg.Name, pkg.Version, len(cached))
+			fmt.Printf("\n  :: Found built package for aur/%s %s (%d archive(s))\n",
+				ui.SanitizeRemote(pkg.Name), ui.SanitizeRemote(pkg.Version), len(cached))
 			for _, c := range cached {
 				fmt.Printf("     %s\n", c.Path)
 			}
@@ -806,7 +831,7 @@ func buildAndInstall(pkg *Package, noConfirm bool, synced map[string]bool) (stri
 			if err := installBuiltPackages(paths, noConfirm); err != nil {
 				return "", err
 			}
-			fmt.Printf("  %s  %s installed from existing build\n", ok, pkg.Name)
+			fmt.Printf("  %s  %s installed from existing build\n", ok, ui.SanitizeRemote(pkg.Name))
 			return pkgDir, nil
 		}
 	}
@@ -814,7 +839,7 @@ func buildAndInstall(pkg *Package, noConfirm bool, synced map[string]bool) (stri
 	if err := buildPackage(pkg, pkgDir, noConfirm, synced); err != nil {
 		return "", err
 	}
-	fmt.Printf("  %s  %s installed\n", ok, pkg.Name)
+	fmt.Printf("  %s  %s installed\n", ok, ui.SanitizeRemote(pkg.Name))
 	return pkgDir, nil
 }
 
@@ -1028,8 +1053,8 @@ func Clone(pkgName string) error {
 	}
 
 	fmt.Printf("Successfully cloned %s to %s\n", pkgName, targetDir)
-	fmt.Printf("Version: %s\n", pkg.Version)
-	fmt.Printf("Description: %s\n", pkg.Description)
+	fmt.Printf("Version: %s\n", ui.SanitizeRemote(pkg.Version))
+	fmt.Printf("Description: %s\n", ui.SanitizeRemote(pkg.Description))
 	return nil
 }
 
@@ -1144,6 +1169,9 @@ func resolveLocalDeps(allDeps []string, cache *pkgCache, warn string) ([]string,
 
 	for _, dep := range unsatisfiedDeps(allDeps) {
 		name := stripVerConstraint(dep)
+		if err := validatePkgName(name); err != nil {
+			return nil, nil, fmt.Errorf("dep %q: %w", name, err)
+		}
 		if cache.InRepo(name) {
 			repoDeps = append(repoDeps, name)
 			continue
@@ -1251,15 +1279,34 @@ func BuildLocal(dir string, noConfirm bool) error {
 	if err := reviewAndConfirmLocalBuild(pkgbuildPath, noConfirm, arrow); err != nil {
 		return err
 	}
+	var depReviewed map[string]string
 	if len(aurOrdered) > 0 {
 		depPlan := &installPlan{AURPackages: aurOrdered}
-		if _, err := reviewAURPKGBUILDs(depPlan, arrow); err != nil {
+		var err error
+		depReviewed, err = reviewAURPKGBUILDs(depPlan, arrow)
+		if err != nil {
 			return err
 		}
 	}
 
 	if err := installRepoDeps(repoDeps, noConfirm, arrow); err != nil {
 		return err
+	}
+
+	// Repo-dep installation may take a while; make sure each dep checkout is
+	// still at the revision the user reviewed before anything is built from
+	// it, mirroring the gate in executeInstallPlan.
+	if err := verifyReviewedHeads(depReviewed); err != nil {
+		return err
+	}
+
+	// reviewAURPKGBUILDs cloned each reviewed dep: mark those checkouts as
+	// synced so buildPackage builds the reviewed tree instead of re-fetching
+	// it (git clone/fetch+reset --hard) after the review. Deps the user
+	// declined to review are not in the map and get cloned as before.
+	depSynced := make(map[string]bool)
+	for name := range depReviewed {
+		depSynced[name] = true
 	}
 
 	// Check for conflicts with installed packages before building AUR deps.
@@ -1286,7 +1333,7 @@ func BuildLocal(dir string, noConfirm bool) error {
 	var builtDirs []string
 	for _, aurPkg := range aurOrdered {
 		fmt.Printf("\n  %s building AUR dep: %s\n", arrow, aurPkg.Name)
-		pkgDir, err := buildAndInstall(aurPkg, noConfirm, nil)
+		pkgDir, err := buildAndInstall(aurPkg, noConfirm, depSynced)
 		if err != nil {
 			return fmt.Errorf("failed to build dep %s: %w", aurPkg.Name, err)
 		}
@@ -1434,7 +1481,9 @@ func reviewPKGBUILD(path string) error {
 	if err != nil {
 		return fmt.Errorf("failed to read PKGBUILD: %w", err)
 	}
-	lines := strings.Split(string(content), "\n")
+	// PKGBUILD content is hostile AUR input; sanitize once at the source so
+	// the summary, red-flag lines and full-file dump below are all covered.
+	lines := strings.Split(ui.SanitizeRemote(string(content)), "\n")
 	important := []string{"pkgname", "pkgver", "pkgrel", "arch", "license", "source", "sha", "md5", "url=", "depends", "makedepends"}
 
 	fmt.Println("\n  :: PKGBUILD summary ::")

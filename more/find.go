@@ -171,9 +171,9 @@ func ListInstalled(cfg *config.Config) error {
 		}
 		tag := ""
 		if IsRemoteSource(rec.Source) {
-			tag = "  [" + rec.Source + "]"
+			tag = "  [" + sanitizeRemote(rec.Source) + "]"
 		}
-		fmt.Printf("  %s  %s %s%s\n", cfg.Style.SymOK, name, ver, tag)
+		fmt.Printf("  %s  %s %s%s\n", cfg.Style.SymOK, sanitizeRemote(name), sanitizeRemote(ver), tag)
 		if rec.InstalledAt != "" {
 			fmt.Printf("         installed: %s\n", rec.InstalledAt)
 		}
@@ -230,8 +230,8 @@ func ListStale(cfg *config.Config) error {
 	sort.Strings(stale)
 	fmt.Printf("  %s  Packages no longer in alps-more repo:\n", cfg.Style.SymWarn)
 	for _, name := range stale {
-		fmt.Printf("    %s  %s\n", cfg.Style.SymBullet, name)
-		fmt.Printf("         to remove: alps repo remove %s\n", name)
+		fmt.Printf("    %s  %s\n", cfg.Style.SymBullet, sanitizeRemote(name))
+		fmt.Printf("         to remove: alps repo remove %s\n", sanitizeRemote(name))
 	}
 	return nil
 }
@@ -288,7 +288,7 @@ func CheckUpdates(cfg *config.Config) (*UpdateSummary, error) {
 
 		if e.Version != "" && rec.Version != "" && e.Version != rec.Version {
 			summary.Upgradeable = append(summary.Upgradeable,
-				fmt.Sprintf("%s %s → %s", name, rec.Version, e.Version))
+				fmt.Sprintf("%s %s → %s", sanitizeRemote(name), sanitizeRemote(rec.Version), sanitizeRemote(e.Version)))
 		}
 	}
 

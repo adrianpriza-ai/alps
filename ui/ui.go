@@ -315,22 +315,6 @@ func sortedKeys(m map[string]string) []string {
 	return keys
 }
 
-// symUpgrade returns an upgrade arrow.
-func symUpgrade() string {
-	if platform.UsesASCIIFallback() {
-		return "->"
-	}
-	return "↑"
-}
-
-// symReinstall returns a reinstall symbol.
-func symReinstall() string {
-	if platform.UsesASCIIFallback() {
-		return ">>"
-	}
-	return "⟳"
-}
-
 // PrintDiagnostic displays system diagnostic information.
 func PrintDiagnostic(cfg *config.Config) {
 	PrintHeader(cfg)
@@ -450,33 +434,6 @@ func PrintRepoSearchResult(cfg *config.Config, name, version, desc string) {
 		verStr, desc)
 }
 
-// PrintUpgradeStatus prints upgrade status.
-func PrintUpgradeStatus(cfg *config.Config, name, fromVer, toVer string) {
-	s := cfg.Style
-	arrow := symUpgrade()
-	if fromVer != "" && toVer != "" {
-		fmt.Printf("  %s%s%s  %s: %s%s%s %s %s%s%s\n",
-			s.ColorInfo, arrow, s.ColorReset,
-			name,
-			s.ColorDim, fromVer, s.ColorReset,
-			arrow,
-			s.ColorSuccess, toVer, s.ColorReset)
-	} else {
-		fmt.Printf("  %s%s%s  %s: update available\n",
-			s.ColorInfo, arrow, s.ColorReset, name)
-	}
-}
-
-// PrintReinstallStatus prints reinstall status.
-func PrintReinstallStatus(cfg *config.Config, name, version string) {
-	s := cfg.Style
-	sym := symReinstall()
-	if version != "" {
-		fmt.Printf("  %s%s%s  %s %s%s%s already up to date — reinstalling...\n",
-			s.ColorWarning, sym, s.ColorReset,
-			name, s.ColorDim, version, s.ColorReset)
-	} else {
-		fmt.Printf("  %s%s%s  %s already installed — reinstalling...\n",
-			s.ColorWarning, sym, s.ColorReset, name)
-	}
-}
+// PrintUpgradeStatus and PrintReinstallStatus were removed: they had no
+// callers and printed unsanitized remote-derived names. Live upgrade and
+// reinstall status lines go through their callers' sanitized paths.

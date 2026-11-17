@@ -126,8 +126,8 @@ func (b *Backend) List() error {
 	for _, name := range names {
 		ver := installed[name]
 		fmt.Printf("  %s%s%s  %s%s%s\n",
-			b.cfg.Style.ColorPrimary, name, b.cfg.Style.ColorReset,
-			b.cfg.Style.ColorDim, ver, b.cfg.Style.ColorReset)
+			b.cfg.Style.ColorPrimary, ui.SanitizeRemote(name), b.cfg.Style.ColorReset,
+			b.cfg.Style.ColorDim, ui.SanitizeRemote(ver), b.cfg.Style.ColorReset)
 	}
 	fmt.Println()
 	return nil
@@ -248,7 +248,7 @@ func (b *Backend) Orphans() error {
 
 	ui.Msgf(b.cfg, ui.LevelInfo, "Found %d AUR orphan package(s):", len(orphans))
 	for _, orphan := range orphans {
-		fmt.Printf("  - %s\n", orphan)
+		fmt.Printf("  - %s\n", ui.SanitizeRemote(orphan))
 	}
 	return nil
 }
@@ -350,28 +350,28 @@ func findOutdated(installed map[string]string, latest map[string]*aur.Package, i
 			case err == nil && update:
 				outdated = append(outdated, *pkg)
 				fmt.Printf("  %s%s%s  %s%s%s → %srebuild%s (upstream %s)\n",
-					style.ColorPrimary, pkg.Name, style.ColorReset,
-					style.ColorDim, installedVer, style.ColorReset,
-					style.ColorSuccess, style.ColorReset, upstreamRev)
+					style.ColorPrimary, ui.SanitizeRemote(pkg.Name), style.ColorReset,
+					style.ColorDim, ui.SanitizeRemote(installedVer), style.ColorReset,
+					style.ColorSuccess, style.ColorReset, ui.SanitizeRemote(upstreamRev))
 				continue
 			case err == nil:
 				// Installed build already matches the upstream tip.
 				fmt.Printf("  %s%s%s  %s%s%s (up to date with upstream %s)\n",
-					style.ColorDim, pkg.Name, style.ColorReset,
-					style.ColorDim, installedVer, style.ColorReset, upstreamRev)
+					style.ColorDim, ui.SanitizeRemote(pkg.Name), style.ColorReset,
+					style.ColorDim, ui.SanitizeRemote(installedVer), style.ColorReset, ui.SanitizeRemote(upstreamRev))
 				continue
 			case errors.Is(err, aur.ErrVCSPinned):
 				// Source anchored to a fixed tag/commit — its published
 				// version is stable, so fall through to normal comparison.
 			case errors.Is(err, aur.ErrUnknownVCSVersion):
 				fmt.Printf("  %s%s%s  %s%s%s (VCS package — version carries no revision; may have updates)\n",
-					style.ColorDim, pkg.Name, style.ColorReset,
-					style.ColorDim, installedVer, style.ColorReset)
+					style.ColorDim, ui.SanitizeRemote(pkg.Name), style.ColorReset,
+					style.ColorDim, ui.SanitizeRemote(installedVer), style.ColorReset)
 				continue
 			default:
 				fmt.Printf("  %s%s%s  %s%s%s (VCS update check failed: %v — may have updates)\n",
-					style.ColorDim, pkg.Name, style.ColorReset,
-					style.ColorDim, installedVer, style.ColorReset, err)
+					style.ColorDim, ui.SanitizeRemote(pkg.Name), style.ColorReset,
+					style.ColorDim, ui.SanitizeRemote(installedVer), style.ColorReset, ui.SanitizeRemote(err.Error()))
 				continue
 			}
 		}
@@ -380,9 +380,9 @@ func findOutdated(installed map[string]string, latest map[string]*aur.Package, i
 		if aur.Vercmp(pkg.Version, installedVer) == 1 {
 			outdated = append(outdated, *pkg)
 			fmt.Printf("  %s%s%s  %s%s%s → %s%s%s\n",
-				style.ColorPrimary, pkg.Name, style.ColorReset,
-				style.ColorDim, installedVer, style.ColorReset,
-				style.ColorSuccess, pkg.Version, style.ColorReset)
+				style.ColorPrimary, ui.SanitizeRemote(pkg.Name), style.ColorReset,
+				style.ColorDim, ui.SanitizeRemote(installedVer), style.ColorReset,
+				style.ColorSuccess, ui.SanitizeRemote(pkg.Version), style.ColorReset)
 		}
 	}
 	return outdated

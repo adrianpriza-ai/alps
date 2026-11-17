@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -197,16 +198,30 @@ func seedLockFile(path string) error {
 }
 
 // openAndLockFile creates the parent directory, opens the lock file, and takes
-// an exclusive flock on it. The first candidate is tried first, so on
-// non-root Linux the root-owned /var/lib/alps attempt fails with EACCES and
-// the caller moves on to the user-cache fallback.
+// an exclusive flock on it. When the lock already exists but is owned by
+// another user (root seeded it 0644), the read-write open fails with EACCES
+// and is retried read-only, so root and non-root writers keep excluding each
+// other on the same canonical lock. Only when the file cannot be opened at all
+// (e.g. it does not exist and the directory is not writable) does the caller
+// move on to seeding and the user-cache fallback.
 func openAndLockFile(path string) (*os.File, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return nil, err
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0644)
 	if err != nil {
-		return nil, err
+		if !errors.Is(err, os.ErrPermission) {
+			return nil, err
+		}
+		// flock(2) takes exclusive locks on O_RDONLY descriptors too, and
+		// locking only needs the fd, never its contents — so a root-owned
+		// 0644 lock file is still lockable by an unprivileged writer. Falling
+		// back to a per-user lock here would let root and non-root writers
+		// mutate installed.json without excluding each other.
+		f, err = os.Open(path)
+		if err != nil {
+			return nil, err
+		}
 	}
 	// Non-blocking attempt with a bounded retry so a hung process does not
 	// block state writes forever.

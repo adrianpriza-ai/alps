@@ -618,3 +618,150 @@ func TestUnprivilegedCommandNonRoot(t *testing.T) {
 		t.Errorf("expected command 'echo', got %q", cmd.Args[0])
 	}
 }
+
+// installStubGitAndMakepkg puts a recording stub git and a failing stub
+// makepkg at the front of PATH for the duration of the test. The git stub
+// appends every invocation (one argument per line) to <dir>/git.log and then
+// exits 1, so any clone/fetch attempt both shows up in the log and aborts
+// the build. Returns the path to git.log.
+func installStubGitAndMakepkg(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	gitLog := filepath.Join(dir, "git.log")
+	gitStub := "#!/bin/sh\n" +
+		"for a in \"$@\"; do printf '%s\\n' \"$a\"; done >> " + gitLog + "\n" +
+		"exit 1\n"
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(gitStub), 0755); err != nil {
+		t.Fatalf("failed to write stub git: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "makepkg"), []byte("#!/bin/sh\nexit 1\n"), 0755); err != nil {
+		t.Fatalf("failed to write stub makepkg: %v", err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return gitLog
+}
+
+// TestBuildPackageWithSyncedMapSkipsGit verifies that buildPackage with a
+// populated synced map builds the existing checkout without touching git:
+// the reviewed checkout must be the built checkout, not re-cloned after the
+// user approved it. The nil-synced case is included as a control to show the
+// stub actually catches a clone attempt.
+func TestBuildPackageWithSyncedMapSkipsGit(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root — makepkg path refuses root; skipping")
+	}
+
+	t.Run("populated synced map does not invoke git", func(t *testing.T) {
+		gitLog := installStubGitAndMakepkg(t)
+		pkg := &Package{Name: "stub-pkg", Version: "1.0-1"}
+
+		err := buildPackage(pkg, t.TempDir(), false, map[string]bool{"stub-pkg": true})
+		if err == nil {
+			t.Fatal("expected an error (stub makepkg fails), got nil")
+		}
+		if !strings.Contains(err.Error(), "makepkg failed") {
+			t.Errorf("expected to reach makepkg, got: %v", err)
+		}
+		if data, readErr := os.ReadFile(gitLog); readErr == nil && strings.TrimSpace(string(data)) != "" {
+			t.Errorf("buildPackage invoked git despite synced map: %s", strings.TrimSpace(string(data)))
+		}
+	})
+
+	t.Run("nil synced map invokes git", func(t *testing.T) {
+		gitLog := installStubGitAndMakepkg(t)
+		pkg := &Package{Name: "stub-pkg", Version: "1.0-1"}
+
+		err := buildPackage(pkg, t.TempDir(), false, nil)
+		if err == nil {
+			t.Fatal("expected an error (stub git fails the clone), got nil")
+		}
+		if !strings.Contains(err.Error(), "git clone failed") {
+			t.Errorf("expected the stub git clone to be attempted, got: %v", err)
+		}
+		if data, readErr := os.ReadFile(gitLog); readErr != nil || strings.TrimSpace(string(data)) == "" {
+			t.Error("buildPackage with nil synced map did not invoke git")
+		}
+	})
+}
+
+// TestInstallWithHelperEnvStripsSecrets verifies that the environment handed
+// to an AUR helper is the sanitized makepkg environment, not a full copy of
+// the parent process environment: secrets must not reach helper/makepkg/
+// PKGBUILD execution.
+func TestInstallWithHelperEnvStripsSecrets(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root — installWithHelper refuses root; skipping")
+	}
+	dir := t.TempDir()
+	envFile := filepath.Join(dir, "env.txt")
+	helper := "#!/bin/sh\n" +
+		"env > " + envFile + "\n" +
+		"exit 0\n"
+	if err := os.WriteFile(filepath.Join(dir, "fakehelper"), []byte(helper), 0755); err != nil {
+		t.Fatalf("failed to write stub helper: %v", err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("GITHUB_TOKEN", "ghp_secret_token_12345")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+	t.Setenv("TERM", "dumb")
+
+	if err := installWithHelper("fakehelper", []string{"stub-pkg"}); err != nil {
+		t.Fatalf("installWithHelper failed: %v", err)
+	}
+
+	data, err := os.ReadFile(envFile)
+	if err != nil {
+		t.Fatalf("stub helper recorded no environment: %v", err)
+	}
+	hasTerm := false
+	for _, line := range strings.Split(string(data), "\n") {
+		key := line
+		if idx := strings.Index(line, "="); idx >= 0 {
+			key = line[:idx]
+		}
+		if key == "GITHUB_TOKEN" || key == "AWS_SECRET_ACCESS_KEY" {
+			t.Errorf("helper environment leaked secret variable %q", key)
+		}
+		if line == "TERM=xterm-256color" {
+			hasTerm = true
+		}
+	}
+	if !hasTerm {
+		t.Error("helper environment is missing forced TERM=xterm-256color")
+	}
+}
+
+// TestResolveDepTreeRejectsInvalidDepName verifies that a dep name failing
+// validation (e.g. option-shaped "--bad") aborts resolution before the name
+// reaches any pacman probe.
+func TestResolveDepTreeRejectsInvalidDepName(t *testing.T) {
+	installStubPacman(t, 1) // exit 1: every probe reports "missing"
+
+	pkg := &Package{Name: "parent-pkg", Depends: []string{"--bad"}}
+	var ordered []*Package
+	var repoDeps []string
+	err := resolveDepTree(pkg, make(map[string]bool), &ordered, &repoDeps, "!", newPkgCache())
+	if err == nil {
+		t.Fatal("expected an error for an invalid dep name, got nil")
+	}
+	if !strings.Contains(err.Error(), `dep "--bad"`) {
+		t.Errorf("error should name the invalid dep, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "parent-pkg") {
+		t.Errorf("error should name the requiring package, got: %v", err)
+	}
+}
+
+// TestResolveLocalDepsRejectsInvalidDepName verifies the same dep-name gate
+// on the local PKGBUILD resolution path.
+func TestResolveLocalDepsRejectsInvalidDepName(t *testing.T) {
+	installStubPacman(t, 1) // exit 1: every probe reports "missing"
+
+	_, _, err := resolveLocalDeps([]string{"--bad"}, newPkgCache(), "!")
+	if err == nil {
+		t.Fatal("expected an error for an invalid dep name, got nil")
+	}
+	if !strings.Contains(err.Error(), `dep "--bad"`) {
+		t.Errorf("error should name the invalid dep, got: %v", err)
+	}
+}

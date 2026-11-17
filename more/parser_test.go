@@ -492,3 +492,104 @@ func TestFilterPlaceholders(t *testing.T) {
 	// We can't read the script content directly, but we know it was created
 	// without error and the manifest entry exists.
 }
+
+// TestProcessShellCommandRejectsPrivEscSpellings verifies that in strict mode
+// (stripEsc) a manifest line invoking a privilege-escalation command is
+// rejected instead of stripped, in every spelling stripPrivEsc's prefix
+// denylist cannot cover (F1/F2). Matching is deliberately suspicious: a token
+// sudo/doas/pkexec/su anywhere in the line counts, and so does a trailing
+// backslash whose continuation the per-line checks cannot see.
+func TestProcessShellCommandRejectsPrivEscSpellings(t *testing.T) {
+	rejected := []string{
+		// prefixes the denylist used to strip — now rejected outright
+		"sudo make install",
+		"doas make install",
+		"pkexec make install",
+		"su -c 'make install'",
+		"cd /x && sudo make install",
+		"cmd | sudo tee /etc/file",
+		// spellings the denylist missed
+		"env sudo make install",
+		"env FOO=1 sudo make install",
+		"command sudo make install",
+		`\sudo make install`,
+		`'sudo' make install`,
+		`"sudo" make install`,
+		"/bin/sudo make install",
+		"/sbin/doas make install",
+		"su\t-c 'make install'",
+		"make install & sudo rm -rf /",
+		"make install &\tsudo rm -rf /",
+		"echo $(sudo rm -rf /)",
+		"echo `sudo rm -rf /`",
+		// backslash continuation: the shell joins the next physical line,
+		// which no per-line check can analyze — fail closed
+		`./configure \`,
+	}
+	for _, line := range rejected {
+		_, err := processShellCommand(line, true)
+		if err == nil {
+			t.Errorf("processShellCommand(%q, strict) = nil error; want rejection", line)
+			continue
+		}
+		if !strings.Contains(err.Error(), "strict mode: refusing privilege-escalating manifest line") {
+			t.Errorf("processShellCommand(%q, strict) error = %v; want strict-mode rejection", line, err)
+		}
+	}
+
+	allowed := []string{
+		"make install",
+		"echo installing sudoers",
+		"pkexec-bin is a tool",
+		"echo pseudo-sudo helper",
+		"echo result",
+	}
+	for _, line := range allowed {
+		out, err := processShellCommand(line, true)
+		if err != nil {
+			t.Errorf("processShellCommand(%q, strict) = error %v; want pass-through", line, err)
+		}
+		if out != line {
+			t.Errorf("processShellCommand(%q, strict) = %q; want it unchanged", line, out)
+		}
+	}
+
+	// Without stripEsc (non-strict mode) the line passes through untouched.
+	out, err := processShellCommand("sudo make install", false)
+	if err != nil {
+		t.Errorf("processShellCommand(sudo line, non-strict) = error %v; want pass-through", err)
+	}
+	if out != "sudo make install" {
+		t.Errorf("processShellCommand(sudo line, non-strict) = %q; want it unchanged", out)
+	}
+}
+
+// TestFilterStrictRejectsPrivEscLines verifies that the strict-mode rejection
+// propagates from processLines through Filter for every operation — including
+// remove/purge, where a sudo-prefixed line must abort the removal instead of
+// being stripped and escalated wholesale (F2).
+func TestFilterStrictRejectsPrivEscLines(t *testing.T) {
+	if platform.IsRoot() || platform.IsTermux() || platform.IsMacOS() {
+		t.Skip("strict-mode rejection applies to the non-root Unix strip path")
+	}
+	ops := []struct {
+		op   platform.OperationType
+		line string
+	}{
+		{platform.OperationInstall, "sudo make install"},
+		{platform.OperationUpgrade, "sudo make install"},
+		{platform.OperationRemove, "sudo rm -rf /usr/bin/mytool"},
+		{platform.OperationPurge, "sudo rm -rf /usr/bin/mytool"},
+	}
+	for _, tc := range ops {
+		ctx := NewMacroContext(&Entry{Name: "pkg", Safety: "strict"}, "")
+		_, err := Filter([]string{tc.line}, ctx, tc.op)
+		if err == nil {
+			t.Errorf("Filter(%q, %s) = nil error; want strict-mode rejection", tc.line, tc.op)
+			continue
+		}
+		if !strings.Contains(err.Error(), "strict mode: refusing privilege-escalating manifest line") {
+			t.Errorf("Filter(%q, %s) error = %v; want strict-mode rejection", tc.line, tc.op, err)
+		}
+	}
+}

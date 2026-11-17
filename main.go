@@ -16,6 +16,7 @@ import (
 	"github.com/adrianpriza-ai/alps/completion"
 	"github.com/adrianpriza-ai/alps/config"
 	"github.com/adrianpriza-ai/alps/extra"
+	"github.com/adrianpriza-ai/alps/internal/pkgregistry"
 	"github.com/adrianpriza-ai/alps/pack"
 	"github.com/adrianpriza-ai/alps/platform"
 	"github.com/adrianpriza-ai/alps/priv"
@@ -196,6 +197,15 @@ func splitFlags(args []string) (pkgs []string, noConfirm bool) {
 // splitFlagsAll returns full parsed flags using ParseFlagsExt.
 func splitFlagsAll(args []string) (pkgs []string, f pack.Flags) {
 	return pack.ParseFlagsExt(args)
+}
+
+// splitFlagsOperands is splitFlagsAll plus operand validation, for the install
+// sinks that append the result directly to a privileged manager's target list.
+// ParseFlagsExt stays permissive because the generic pass-through forwards
+// dash-prefixed args deliberately, pinned behind a "--" separator; here the
+// names become raw targets, so a flag-shaped operand is rejected outright.
+func splitFlagsOperands(args []string) (pkgs []string, f pack.Flags, err error) {
+	return pkgregistry.ParseOperands(args)
 }
 
 func fmtCmd(cmdArgs []string, extraArgs []string) string {
@@ -432,7 +442,11 @@ func runPacmanWithAURFallback(args []string, dryRun bool, cfg *config.Config) {
 		return
 	}
 
-	pkgs, flags := splitFlagsAll(args)
+	pkgs, flags, err := splitFlagsOperands(args)
+	if err != nil {
+		ui.Msgf(cfg, ui.LevelError, "%v", err)
+		return
+	}
 	noConfirm := flags.NoConfirm
 
 	// Print warnings for unsupported flags
@@ -506,7 +520,7 @@ func pacmanInstallRepoPkgs(repoPkgs []string, dryRun, noConfirm, force bool, cfg
 			return
 		}
 	}
-	pacmanArgs := append([]string{"-S"}, repoPkgs...)
+	pacmanArgs := []string{"-S"}
 
 	// Build extra flags using the flag pipeline
 	flags := pack.Flags{NoConfirm: noConfirm, Force: force}
@@ -520,6 +534,12 @@ func pacmanInstallRepoPkgs(repoPkgs []string, dryRun, noConfirm, force bool, cfg
 			pacmanArgs = append(pacmanArgs, dryRunFlag)
 		}
 	}
+
+	// The "--" pins the user-supplied targets as operands, so a dash-prefixed
+	// value can never be parsed as an option of the (sudo-elevated) pacman
+	// invocation. This mirrors the separator in runWithBackendFlagsExt.
+	pacmanArgs = append(pacmanArgs, "--")
+	pacmanArgs = append(pacmanArgs, repoPkgs...)
 
 	var cmd *exec.Cmd
 	var err error
@@ -1189,7 +1209,11 @@ func runAptWithSnapFallback(args []string, dryRun bool, cfg *config.Config) {
 		return
 	}
 
-	pkgs, flags := splitFlagsAll(args)
+	pkgs, flags, err := splitFlagsOperands(args)
+	if err != nil {
+		ui.Msgf(cfg, ui.LevelError, "%v", err)
+		return
+	}
 	noConfirm := flags.NoConfirm
 	realBackend := pack.DetectRealApt()
 
@@ -1240,7 +1264,7 @@ func runAptWithSnapFallback(args []string, dryRun bool, cfg *config.Config) {
 	}
 
 	if len(repoPkgs) > 0 {
-		aptArgs := append([]string{realBackend, "install"}, repoPkgs...)
+		aptArgs := []string{realBackend, "install"}
 
 		// Build extra flags using the flag pipeline
 		installFlags := pack.Flags{NoConfirm: noConfirm, Force: flags.Force}
@@ -1254,6 +1278,12 @@ func runAptWithSnapFallback(args []string, dryRun bool, cfg *config.Config) {
 				aptArgs = append(aptArgs, dryRunFlag)
 			}
 		}
+
+		// The "--" pins the user-supplied targets as operands, so a dash-prefixed
+		// value can never be parsed as an option of the (sudo-elevated) apt
+		// invocation. This mirrors the separator in runWithBackendFlagsExt.
+		aptArgs = append(aptArgs, "--")
+		aptArgs = append(aptArgs, repoPkgs...)
 
 		var cmd *exec.Cmd
 		var err error

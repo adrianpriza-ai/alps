@@ -40,7 +40,21 @@ const (
 // Tests can replace this variable to inject a mock transport or point at a
 // fake RPC server: save the original, swap in a test client, and defer
 // restoring it.
-var aurHTTPClient = &http.Client{Timeout: 15 * time.Second}
+// The redirect policy re-validates every hop — like every other fetch
+// client, HTTPS-only with a nonempty hostname — so a compromised AUR
+// endpoint cannot bounce an RPC lookup to a plaintext or unvalidated URL.
+var aurHTTPClient = &http.Client{
+	Timeout: 15 * time.Second,
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("stopped after 10 redirects")
+		}
+		if req.URL.Scheme != "https" || req.URL.Host == "" {
+			return fmt.Errorf("AUR redirect requires HTTPS: %s", req.URL)
+		}
+		return nil
+	},
+}
 
 // Package represents an AUR package.
 type Package struct {
@@ -108,7 +122,7 @@ func fetchRPC(ctx context.Context, rawURL string) (*rpcResponse, error) {
 					return nil, fmt.Errorf("failed to parse AUR response: %w", jsonErr)
 				}
 				if result.Error != "" {
-					return nil, fmt.Errorf("AUR error: %s", result.Error)
+					return nil, fmt.Errorf("AUR error: %s", ui.SanitizeRemote(result.Error))
 				}
 				return &result, nil
 
@@ -307,7 +321,7 @@ func PrintPackageInfo(w io.Writer, p *Package) {
 		fmt.Fprintf(w, "    %s\n", ui.SanitizeRemote(p.Description))
 	}
 	if len(p.License) > 0 {
-		fmt.Fprintf(w, "    License     : %s\n", strings.Join(p.License, ", "))
+		fmt.Fprintf(w, "    License     : %s\n", ui.SanitizeRemote(strings.Join(p.License, ", ")))
 	}
 	if p.Maintainer != "" {
 		fmt.Fprintf(w, "    Maintainer  : %s\n", ui.SanitizeRemote(p.Maintainer))
@@ -319,10 +333,10 @@ func PrintPackageInfo(w io.Writer, p *Package) {
 		fmt.Fprintf(w, "    URL         : %s\n", ui.SanitizeRemote(p.URL))
 	}
 	if len(p.Depends) > 0 {
-		fmt.Fprintf(w, "    Depends     : %s\n", strings.Join(p.Depends, "  "))
+		fmt.Fprintf(w, "    Depends     : %s\n", ui.SanitizeRemote(strings.Join(p.Depends, "  ")))
 	}
 	if len(p.MakeDepends) > 0 {
-		fmt.Fprintf(w, "    MakeDepends : %s\n", strings.Join(p.MakeDepends, "  "))
+		fmt.Fprintf(w, "    MakeDepends : %s\n", ui.SanitizeRemote(strings.Join(p.MakeDepends, "  ")))
 	}
 	fmt.Fprintln(w)
 }

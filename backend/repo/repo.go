@@ -54,7 +54,7 @@ func (b *Backend) Update(dryRun bool) error {
 			"%d package(s) have updates available — run 'alps repo upgrade' to apply",
 			len(summary.Upgradeable))
 		for _, pkg := range summary.Upgradeable {
-			fmt.Printf("       %s\n", pkg)
+			fmt.Printf("       %s\n", ui.SanitizeRemote(pkg))
 		}
 	}
 	if len(summary.Stale) > 0 {
@@ -62,7 +62,7 @@ func (b *Backend) Update(dryRun bool) error {
 			"%d package(s) no longer in repo — run 'alps repo remove <pkg>' to clean up",
 			len(summary.Stale))
 		for _, name := range summary.Stale {
-			fmt.Printf("       %s\n", name)
+			fmt.Printf("       %s\n", ui.SanitizeRemote(name))
 		}
 	}
 	return nil
@@ -201,10 +201,10 @@ func (b *Backend) removeOrPurge(pkgs []string, dryRun, purge bool) (bool, error)
 
 		if purge {
 			ui.Msgf(b.cfg, ui.LevelWarn, "Purge %s%s%s? This removes the package AND its config/data files.",
-				b.cfg.Style.ColorBold, entry.Name, b.cfg.Style.ColorReset+b.cfg.Style.ColorWarning)
+				b.cfg.Style.ColorBold, ui.SanitizeRemote(entry.Name), b.cfg.Style.ColorReset+b.cfg.Style.ColorWarning)
 		} else {
 			ui.Msgf(b.cfg, ui.LevelInfo, "Remove %s%s%s from alps-more?",
-				b.cfg.Style.ColorBold, entry.Name, b.cfg.Style.ColorReset+b.cfg.Style.ColorInfo)
+				b.cfg.Style.ColorBold, ui.SanitizeRemote(entry.Name), b.cfg.Style.ColorReset+b.cfg.Style.ColorInfo)
 		}
 		if stale {
 			ui.Msg(b.cfg, ui.LevelWarn, "package is no longer in repo; using saved uninstall commands")
@@ -215,14 +215,14 @@ func (b *Backend) removeOrPurge(pkgs []string, dryRun, purge bool) (bool, error)
 			if len(entry.RemoveLines) > 0 {
 				fmt.Printf("  %sremove:%s\n", b.cfg.Style.ColorBold, b.cfg.Style.ColorReset)
 				for _, line := range entry.RemoveLines {
-					fmt.Printf("  %s$ %s%s\n", b.cfg.Style.ColorDim, line, b.cfg.Style.ColorReset)
+					fmt.Printf("  %s$ %s%s\n", b.cfg.Style.ColorDim, ui.SanitizeRemote(line), b.cfg.Style.ColorReset)
 				}
 				fmt.Println()
 			}
 			if len(entry.PurgeLines) > 0 {
 				fmt.Printf("  %spurge:%s\n", b.cfg.Style.ColorBold, b.cfg.Style.ColorReset)
 				for _, line := range entry.PurgeLines {
-					fmt.Printf("  %s$ %s%s\n", b.cfg.Style.ColorDim, line, b.cfg.Style.ColorReset)
+					fmt.Printf("  %s$ %s%s\n", b.cfg.Style.ColorDim, ui.SanitizeRemote(line), b.cfg.Style.ColorReset)
 				}
 			} else {
 				fmt.Printf("  %s%s  no purge_cmd defined — only remove will run%s\n",
@@ -230,7 +230,7 @@ func (b *Backend) removeOrPurge(pkgs []string, dryRun, purge bool) (bool, error)
 			}
 		} else {
 			for _, line := range entry.RemoveLines {
-				fmt.Printf("  %s$ %s%s\n", b.cfg.Style.ColorDim, line, b.cfg.Style.ColorReset)
+				fmt.Printf("  %s$ %s%s\n", b.cfg.Style.ColorDim, ui.SanitizeRemote(line), b.cfg.Style.ColorReset)
 			}
 		}
 
@@ -513,7 +513,7 @@ func (b *Backend) Upgrade(pkgs []string, dryRun bool) error {
 		if p.err != "" {
 			fmt.Printf("  %s!%s  %s %s(%s)%s\n",
 				b.cfg.Style.ColorWarning, b.cfg.Style.ColorReset,
-				p.name, b.cfg.Style.ColorDim, p.err, b.cfg.Style.ColorReset)
+				ui.SanitizeRemote(p.name), b.cfg.Style.ColorDim, ui.SanitizeRemote(p.err), b.cfg.Style.ColorReset)
 		} else if p.from == p.to {
 			// Skip up-to-date packages — they clutter the preview when
 			// there are many installed packages.
@@ -525,9 +525,9 @@ func (b *Backend) Upgrade(pkgs []string, dryRun bool) error {
 			}
 			fmt.Printf("  %s%s%s  %s: %s%s%s -> %s%s%s%s\n",
 				b.cfg.Style.ColorDim, b.cfg.Style.SymArrow, b.cfg.Style.ColorReset,
-				p.name,
-				b.cfg.Style.ColorDim, p.from, b.cfg.Style.ColorReset,
-				b.cfg.Style.ColorSuccess, p.to, tag, b.cfg.Style.ColorReset)
+				ui.SanitizeRemote(p.name),
+				b.cfg.Style.ColorDim, ui.SanitizeRemote(p.from), b.cfg.Style.ColorReset,
+				b.cfg.Style.ColorSuccess, ui.SanitizeRemote(p.to), tag, b.cfg.Style.ColorReset)
 		}
 	}
 	fmt.Println()
@@ -677,22 +677,25 @@ func (b *Backend) fetchRepoEntry(pkgName string) (*more.Entry, *more.RemoteRef, 
 
 // printRepoInstallPreview shows install preview for alps-more and GitHub entries
 func (b *Backend) printRepoInstallPreview(entry *more.Entry, source string) {
+	// Entry fields and command lines come from remote manifests (alps-more
+	// cache or fetched ALPSMORE), so strip terminal control sequences before
+	// echoing them into the confirmation prompt.
 	ui.Msgf(b.cfg, ui.LevelInfo, "Install %s%s%s from %s?",
-		b.cfg.Style.ColorBold, entry.Name, b.cfg.Style.ColorReset+b.cfg.Style.ColorInfo, source)
+		b.cfg.Style.ColorBold, ui.SanitizeRemote(entry.Name), b.cfg.Style.ColorReset+b.cfg.Style.ColorInfo, ui.SanitizeRemote(source))
 	if entry.Desc != "" {
-		fmt.Printf("  %s%s%s\n", b.cfg.Style.ColorDim, entry.Desc, b.cfg.Style.ColorReset)
+		fmt.Printf("  %s%s%s\n", b.cfg.Style.ColorDim, ui.SanitizeRemote(entry.Desc), b.cfg.Style.ColorReset)
 	}
 	if entry.Author != "" {
-		fmt.Printf("  %sauthor: %s%s\n", b.cfg.Style.ColorDim, entry.Author, b.cfg.Style.ColorReset)
+		fmt.Printf("  %sauthor: %s%s\n", b.cfg.Style.ColorDim, ui.SanitizeRemote(entry.Author), b.cfg.Style.ColorReset)
 	}
 	if entry.Version != "" {
-		fmt.Printf("  %sversion: %s%s\n", b.cfg.Style.ColorDim, entry.Version, b.cfg.Style.ColorReset)
+		fmt.Printf("  %sversion: %s%s\n", b.cfg.Style.ColorDim, ui.SanitizeRemote(entry.Version), b.cfg.Style.ColorReset)
 	}
 	fmt.Println()
 
 	fmt.Printf("  %sinstall:%s\n", b.cfg.Style.ColorBold, b.cfg.Style.ColorReset)
 	for _, line := range entry.CmdLines {
-		fmt.Printf("  %s$ %s%s\n", b.cfg.Style.ColorDim, line, b.cfg.Style.ColorReset)
+		fmt.Printf("  %s$ %s%s\n", b.cfg.Style.ColorDim, ui.SanitizeRemote(line), b.cfg.Style.ColorReset)
 	}
 
 	fmt.Println()

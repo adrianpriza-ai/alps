@@ -1,6 +1,7 @@
 package aur
 
 import (
+	"crypto/tls"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -284,6 +285,76 @@ func TestExistsWithFakeServer(t *testing.T) {
 
 		if Exists("nonexistent-package-xyz") {
 			t.Error("Exists(nonexistent) = true, want false")
+		}
+	})
+}
+
+// --- aurHTTPClient redirect policy ---
+
+// TestAURHTTPClientRedirectPolicy verifies the shared AUR client's
+// CheckRedirect: every hop is re-validated (HTTPS-only, nonempty hostname,
+// 10-hop cap), so a compromised endpoint cannot bounce an RPC lookup to a
+// plaintext or unvalidated URL. The initial request is issued directly with
+// aurHTTPClient.Do (not fetchRPC) to avoid the RPC retry/backoff loop.
+func TestAURHTTPClientRedirectPolicy(t *testing.T) {
+	t.Run("redirect to plain http is refused", func(t *testing.T) {
+		var plainSrv *httptest.Server
+		redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", plainSrv.URL)
+			w.WriteHeader(http.StatusFound)
+		}))
+		defer redirectSrv.Close()
+		plainSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Error("plain-http redirect target must never be contacted")
+		}))
+		defer plainSrv.Close()
+
+		req, err := http.NewRequest(http.MethodGet, redirectSrv.URL, nil)
+		if err != nil {
+			t.Fatalf("request build failed: %v", err)
+		}
+		resp, err := aurHTTPClient.Do(req)
+		if err == nil {
+			resp.Body.Close()
+			t.Fatal("expected the plain-http redirect to be refused, got nil error")
+		}
+		if !strings.Contains(err.Error(), "AUR redirect requires HTTPS") {
+			t.Errorf("expected HTTPS-only redirect error, got: %v", err)
+		}
+	})
+
+	t.Run("redirect chain stops after 10 hops", func(t *testing.T) {
+		var loopSrv *httptest.Server
+		loopSrv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", loopSrv.URL+"/loop")
+			w.WriteHeader(http.StatusFound)
+		}))
+		defer loopSrv.Close()
+
+		// Route aurHTTPClient through a transport that trusts the test TLS
+		// server, keeping the production client (and its CheckRedirect)
+		// in place; restore the transport afterwards.
+		origClient := aurHTTPClient
+		origTransport := aurHTTPClient.Transport
+		aurHTTPClient.Transport = &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // test-only server
+		}
+		defer func() {
+			aurHTTPClient = origClient
+			aurHTTPClient.Transport = origTransport
+		}()
+
+		req, err := http.NewRequest(http.MethodGet, loopSrv.URL+"/loop", nil)
+		if err != nil {
+			t.Fatalf("request build failed: %v", err)
+		}
+		resp, err := aurHTTPClient.Do(req)
+		if err == nil {
+			resp.Body.Close()
+			t.Fatal("expected the redirect loop to hit the hop cap, got nil error")
+		}
+		if !strings.Contains(err.Error(), "stopped after 10 redirects") {
+			t.Errorf("expected 10-redirect cap error, got: %v", err)
 		}
 	})
 }

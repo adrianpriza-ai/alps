@@ -10,6 +10,45 @@ import (
 	"github.com/adrianpriza-ai/alps/priv"
 )
 
+// sanitizeRemote strips terminal control sequences from remote-derived text
+// (ALPSMORE names, versions, sources, descriptions) before it is printed.
+// It mirrors ui.SanitizeRemote and is duplicated here because ui imports
+// more, so more cannot import ui without an import cycle — keep in sync.
+func sanitizeRemote(s string) string {
+	dirty := false
+	for _, r := range s {
+		if isRemoteControlRune(r) {
+			dirty = true
+			break
+		}
+	}
+	if !dirty {
+		return s
+	}
+	return strings.Map(func(r rune) rune {
+		if isRemoteControlRune(r) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// isRemoteControlRune reports whether r is a C0 control (including ESC),
+// DEL, or a C1 control in the 0x80–0x9f range. Tab and newline are preserved.
+func isRemoteControlRune(r rune) bool {
+	switch {
+	case r == '\n' || r == '\t':
+		return false
+	case r < 0x20:
+		return true
+	case r == 0x7f:
+		return true
+	case r >= 0x80 && r <= 0x9f:
+		return true
+	}
+	return false
+}
+
 // Install installs a package entry, upgrading if a different version is already present.
 func Install(e *Entry, cfg *config.Config) error {
 	priv.Invalidate()
@@ -20,17 +59,17 @@ func Install(e *Entry, cfg *config.Config) error {
 		// Different version → upgrade, not reinstall
 		if e.Version != "" && rec.Version != "" && e.Version != rec.Version {
 			fmt.Printf("  %s  %s: %s -> %s\n",
-				cfg.Style.SymArrow, e.Name, rec.Version, e.Version)
+				cfg.Style.SymArrow, sanitizeRemote(e.Name), sanitizeRemote(rec.Version), sanitizeRemote(e.Version))
 			return runOperation(e, platform.OperationUpgrade)
 		}
 
 		// Same version or missing version info → reinstall
 		if e.Version != "" && rec.Version != "" {
 			fmt.Printf("  %s  %s %s already installed — reinstalling...\n",
-				cfg.Style.SymInfo, e.Name, e.Version)
+				cfg.Style.SymInfo, sanitizeRemote(e.Name), sanitizeRemote(e.Version))
 		} else {
 			fmt.Printf("  %s  %s already installed — reinstalling...\n",
-				cfg.Style.SymInfo, e.Name)
+				cfg.Style.SymInfo, sanitizeRemote(e.Name))
 		}
 	}
 
@@ -40,7 +79,7 @@ func Install(e *Entry, cfg *config.Config) error {
 // InstallFromGitHub fetches an ALPSMORE file and installs it.
 // Official alps-more entries take priority.
 func InstallFromGitHub(repoPath string, cfg *config.Config) error {
-	fmt.Printf("  fetching ALPSMORE from github.com/%s...\n", repoPath)
+	fmt.Printf("  fetching ALPSMORE from github.com/%s...\n", sanitizeRemote(repoPath))
 
 	e, err := FetchALPSMORE(repoPath)
 	if err != nil {
@@ -50,7 +89,7 @@ func InstallFromGitHub(repoPath string, cfg *config.Config) error {
 	// Official alps-more takes priority.
 	if official, err := Find(e.Name, cfg); err == nil {
 		fmt.Printf("  %s  %q found in official alps-more repo — using that instead.\n",
-			cfg.Style.SymInfo, official.Name)
+			cfg.Style.SymInfo, sanitizeRemote(official.Name))
 		return Install(official, cfg)
 	}
 
@@ -134,17 +173,17 @@ func Upgrade(name string, cfg *config.Config) error {
 	}
 
 	if e.Version == "" || rec.Version == "" {
-		fmt.Printf("  %s  %s: no version info, reinstalling...\n", cfg.Style.SymInfo, name)
+		fmt.Printf("  %s  %s: no version info, reinstalling...\n", cfg.Style.SymInfo, sanitizeRemote(name))
 		WarnReducedSafety(e, rec, cfg)
 		return runOperation(e, platform.OperationInstall)
 	}
 
 	if e.Version == rec.Version {
-		fmt.Printf("  %s  %s %s is already up to date.\n", cfg.Style.SymOK, name, e.Version)
+		fmt.Printf("  %s  %s %s is already up to date.\n", cfg.Style.SymOK, sanitizeRemote(name), sanitizeRemote(e.Version))
 		return nil
 	}
 
-	fmt.Printf("  %s  %s: %s -> %s\n", cfg.Style.SymArrow, name, rec.Version, e.Version)
+	fmt.Printf("  %s  %s: %s -> %s\n", cfg.Style.SymArrow, sanitizeRemote(name), sanitizeRemote(rec.Version), sanitizeRemote(e.Version))
 	WarnReducedSafety(e, rec, cfg)
 
 	return runOperation(e, platform.OperationUpgrade)
@@ -173,16 +212,16 @@ func UpgradeFromSource(name, source string, cfg *config.Config) error {
 	}
 
 	if e.Version == "" || rec.Version == "" {
-		fmt.Printf("  %s  %s: no version info, reinstalling...\n", cfg.Style.SymInfo, name)
+		fmt.Printf("  %s  %s: no version info, reinstalling...\n", cfg.Style.SymInfo, sanitizeRemote(name))
 		WarnReducedSafety(e, rec, cfg)
 		return runOperation(e, platform.OperationInstall)
 	}
 	if e.Version == rec.Version {
-		fmt.Printf("  %s  %s %s is already up to date.\n", cfg.Style.SymOK, name, e.Version)
+		fmt.Printf("  %s  %s %s is already up to date.\n", cfg.Style.SymOK, sanitizeRemote(name), sanitizeRemote(e.Version))
 		return nil
 	}
 
-	fmt.Printf("  %s  %s: %s -> %s\n", cfg.Style.SymArrow, name, rec.Version, e.Version)
+	fmt.Printf("  %s  %s: %s -> %s\n", cfg.Style.SymArrow, sanitizeRemote(name), sanitizeRemote(rec.Version), sanitizeRemote(e.Version))
 	WarnReducedSafety(e, rec, cfg)
 
 	return runOperation(e, platform.OperationUpgrade)
@@ -196,17 +235,17 @@ func UpgradeEntry(e *Entry, rec *InstalledRecord, cfg *config.Config) error {
 	priv.Invalidate()
 
 	if e.Version == "" || rec.Version == "" {
-		fmt.Printf("  %s  %s: no version info, reinstalling...\n", cfg.Style.SymInfo, e.Name)
+		fmt.Printf("  %s  %s: no version info, reinstalling...\n", cfg.Style.SymInfo, sanitizeRemote(e.Name))
 		WarnReducedSafety(e, *rec, cfg)
 		return runOperation(e, platform.OperationInstall)
 	}
 
 	if e.Version == rec.Version {
-		fmt.Printf("  %s  %s %s is already up to date.\n", cfg.Style.SymOK, e.Name, e.Version)
+		fmt.Printf("  %s  %s %s is already up to date.\n", cfg.Style.SymOK, sanitizeRemote(e.Name), sanitizeRemote(e.Version))
 		return nil
 	}
 
-	fmt.Printf("  %s  %s: %s -> %s\n", cfg.Style.SymArrow, e.Name, rec.Version, e.Version)
+	fmt.Printf("  %s  %s: %s -> %s\n", cfg.Style.SymArrow, sanitizeRemote(e.Name), sanitizeRemote(rec.Version), sanitizeRemote(e.Version))
 	WarnReducedSafety(e, *rec, cfg)
 
 	return runOperation(e, platform.OperationUpgrade)
@@ -237,7 +276,7 @@ func UpgradeAll(cfg *config.Config) error {
 		// Remote-sourced (github/gitlab): upgrade by re-fetching ALPSMORE.
 		if IsRemoteSource(rec.Source) {
 			if err := UpgradeFromSource(name, rec.Source, cfg); err != nil {
-				fmt.Printf("  %s  %s: %v\n", cfg.Style.SymErr, name, err)
+				fmt.Printf("  %s  %s: %v\n", cfg.Style.SymErr, sanitizeRemote(name), sanitizeRemote(err.Error()))
 				failed++
 			} else {
 				upgraded++
@@ -248,24 +287,24 @@ func UpgradeAll(cfg *config.Config) error {
 		e, err := Find(name, cfg)
 		if err != nil {
 			if strings.Contains(err.Error(), "not found in alps-more repo") {
-				fmt.Printf("  %s  %s: no longer in repo (stale) — skipping\n", cfg.Style.SymWarn, name)
-				fmt.Printf("       to remove: alps repo remove %s\n", name)
+				fmt.Printf("  %s  %s: no longer in repo (stale) — skipping\n", cfg.Style.SymWarn, sanitizeRemote(name))
+				fmt.Printf("       to remove: alps repo remove %s\n", sanitizeRemote(name))
 				stale++
 			} else {
-				fmt.Printf("  %s  %s: %v\n", cfg.Style.SymErr, name, err)
+				fmt.Printf("  %s  %s: %v\n", cfg.Style.SymErr, sanitizeRemote(name), sanitizeRemote(err.Error()))
 				failed++
 			}
 			continue
 		}
 
 		if e.Version != "" && rec.Version != "" && e.Version == rec.Version {
-			fmt.Printf("  %s  %s %s\n", cfg.Style.SymOK, name, e.Version)
+			fmt.Printf("  %s  %s %s\n", cfg.Style.SymOK, sanitizeRemote(name), sanitizeRemote(e.Version))
 			upToDate++
 			continue
 		}
 
 		if err := Upgrade(name, cfg); err != nil {
-			fmt.Printf("  %s  %s: %v\n", cfg.Style.SymErr, name, err)
+			fmt.Printf("  %s  %s: %v\n", cfg.Style.SymErr, sanitizeRemote(name), sanitizeRemote(err.Error()))
 			failed++
 		} else {
 			upgraded++

@@ -353,7 +353,7 @@ func FetchAndCache(cfg *config.Config) error {
 		return fmt.Errorf("downloaded content is empty or invalid — cache not updated")
 	}
 
-	fmt.Printf("  fetched from %s\n", src)
+	fmt.Printf("  fetched from %s\n", sanitizeRemote(src))
 
 	if err := ensureCacheDir(); err != nil {
 		return fmt.Errorf("failed to create cache dir: %w", err)
