@@ -233,7 +233,6 @@ func ensureWith(p escalatePolicy) error {
 		if exec.Command("sudo", "-n", "true").Run() == nil {
 			return nil
 		}
-		fmt.Println()
 		pw := exec.Command("sudo", "-v")
 		pw.Stdout = os.Stdout
 		pw.Stderr = os.Stderr
