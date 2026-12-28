@@ -273,9 +273,10 @@ func splitVCSEntry(entry string) *vcsSource {
 }
 
 // allowedVCSSchemes lists the network schemes a VCS probe may be pointed at.
-// Anything else (including a bare local path that never references a remote
-// the user chose) is refused.
-var allowedVCSSchemes = []string{"https://", "http://", "ssh://", "git://", "file://"}
+// Only encrypted transports are accepted: plaintext http:// and git:// allow a
+// MITM to spoof the up-to-date probe, and file:// lets a PKGBUILD point the
+// probe at local paths. Anything else is refused.
+var allowedVCSSchemes = []string{"https://", "ssh://"}
 
 // validateVCSURL rejects URLs that would turn the revision probe into an
 // execution or option-injection primitive. Git's gitremote-helpers(1)

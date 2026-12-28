@@ -33,7 +33,8 @@ const Version = "dev"
 const (
 	aurRPCBase    = "https://aur.archlinux.org/rpc/v5/"
 	absGitLab     = "https://gitlab.archlinux.org/archlinux/packaging/packages/"
-	aurMaxRetries = 5 // maximum number of AUR RPC fetch attempts
+	aurMaxRetries = 5       // maximum number of AUR RPC fetch attempts
+	maxRPCBody    = 5 << 20 // 5 MiB cap on AUR RPC response bodies
 )
 
 // aurHTTPClient is a shared HTTP client for AUR requests.
@@ -111,11 +112,14 @@ func fetchRPC(ctx context.Context, rawURL string) (*rpcResponse, error) {
 		} else {
 			switch {
 			case resp.StatusCode == http.StatusOK:
-				body, readErr := io.ReadAll(resp.Body)
+				body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxRPCBody+1))
 				resp.Body.Close()
 				if readErr != nil {
 					lastErr = fmt.Errorf("failed to read AUR response: %w", readErr)
 					break
+				}
+				if len(body) > maxRPCBody {
+					return nil, fmt.Errorf("AUR response exceeds %d bytes", maxRPCBody)
 				}
 				var result rpcResponse
 				if jsonErr := json.Unmarshal(body, &result); jsonErr != nil {
@@ -360,20 +364,29 @@ func validatePkgNames(names []string) error {
 	return nil
 }
 
-// editorIsSafe checks that the EDITOR value is a safe single binary path —
-// rejects values containing shell metacharacters or flags.
+// safeEditors is the allowlist of editor binaries that reviewPKGBUILD may
+// launch. Shell interpreters and general-purpose language runtimes are not
+// editors: EDITOR=sh would execute the PKGBUILD instead of showing it.
+var safeEditors = map[string]bool{
+	"nano": true, "vim": true, "vi": true, "nvim": true, "emacs": true,
+	"emacsclient": true, "micro": true, "joe": true, "ne": true, "ed": true,
+	"mcedit": true, "hx": true, "kak": true, "code": true, "codium": true,
+	"gedit": true, "kate": true, "kwrite": true, "mousepad": true,
+	"leafpad": true, "pluma": true, "xed": true, "sublime_text": true,
+}
+
+// editorIsSafe checks that the EDITOR value is a safe single editor binary —
+// rejects shell metacharacters, flags, multi-word values and anything not on
+// the editor allowlist.
 func editorIsSafe(editor string) bool {
-	if editor == "" || strings.ContainsAny(editor, "|;&$`\\'\"()<>!") {
+	if editor == "" || strings.ContainsAny(editor, "|;&$`\\'\"()<>!\n\r\t") {
 		return false
 	}
 	parts := strings.Fields(editor)
-	if len(parts) == 0 || strings.HasPrefix(parts[0], "-") {
+	if len(parts) != 1 || strings.HasPrefix(parts[0], "-") {
 		return false
 	}
-	if len(parts) > 1 {
-		return false
-	}
-	return true
+	return safeEditors[filepath.Base(parts[0])]
 }
 
 // EditorIsSafe reports whether an EDITOR value is a safe single binary name

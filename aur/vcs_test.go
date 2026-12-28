@@ -159,6 +159,36 @@ func TestSplitVCSEntry(t *testing.T) {
 	}
 }
 
+// TestValidateVCSURLSchemes verifies only encrypted network schemes are
+// accepted for VCS probes; plaintext, local and transport:: forms are refused.
+func TestValidateVCSURLSchemes(t *testing.T) {
+	allowed := []string{
+		"https://github.com/foo/bar.git",
+		"ssh://git@example.com/repo.git",
+	}
+	for _, u := range allowed {
+		if err := validateVCSURL("git", u); err != nil {
+			t.Errorf("validateVCSURL(%q) unexpected error: %v", u, err)
+		}
+	}
+	refused := []string{
+		"http://example.com/repo.git",
+		"git://example.com/repo.git",
+		"file:///etc/passwd",
+		"ext::sh -c id",
+		"-oProxyCommand=id",
+		"",
+	}
+	for _, u := range refused {
+		if err := validateVCSURL("git", u); err == nil {
+			t.Errorf("validateVCSURL(%q) expected error, got nil", u)
+		}
+	}
+	if src := splitVCSEntry("git+http://example.com/repo.git"); src != nil {
+		t.Errorf("splitVCSEntry accepted plaintext http URL: %+v", src)
+	}
+}
+
 // TestFirstVCSSource ensures the first VCS entry wins over later ones and
 // that non-VCS entries are skipped.
 func TestFirstVCSSource(t *testing.T) {

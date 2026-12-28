@@ -16,6 +16,16 @@ import (
 // generation to fail. Using /tmp directly keeps the socket path well within
 // that limit on both Linux and macOS.
 // The directory is registered for cleanup via t.Cleanup.
+func requireGPGAgent(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("gpg"); err != nil {
+		t.Skip("gpg not installed — skipping GPG signature test")
+	}
+	if _, err := exec.LookPath("gpg-agent"); err != nil {
+		t.Skip("gpg-agent not installed — skipping GPG signature test")
+	}
+}
+
 func gpgTempHome(t *testing.T) string {
 	t.Helper()
 	// Explicitly use /tmp, not os.TempDir(). On macOS os.TempDir() returns
@@ -49,9 +59,7 @@ func TestVerifyPGPSignatureNoSigFile(t *testing.T) {
 
 // TestVerifyPGPSignatureValidSig verifies that a valid GPG signature passes verification.
 func TestVerifyPGPSignatureValidSig(t *testing.T) {
-	if _, err := exec.LookPath("gpg"); err != nil {
-		t.Skip("gpg not installed — skipping GPG signature test")
-	}
+	requireGPGAgent(t)
 
 	// Create an ephemeral GPG homedir to avoid polluting the user's keyring.
 	// Use gpgTempHome (short path under /tmp) rather than t.TempDir(): on
@@ -108,9 +116,7 @@ Expire-Date: 0
 // TestVerifyPGPSignatureInvalidSig verifies that a tampered package
 // (valid .sig, but modified file) fails verification.
 func TestVerifyPGPSignatureInvalidSig(t *testing.T) {
-	if _, err := exec.LookPath("gpg"); err != nil {
-		t.Skip("gpg not installed — skipping GPG signature test")
-	}
+	requireGPGAgent(t)
 
 	gpgHome := gpgTempHome(t)
 
@@ -175,9 +181,7 @@ Expire-Date: 0
 // TestVerifyPGPSignatureWrongKey verifies that a signature made with a
 // different key fails verification.
 func TestVerifyPGPSignatureWrongKey(t *testing.T) {
-	if _, err := exec.LookPath("gpg"); err != nil {
-		t.Skip("gpg not installed — skipping GPG signature test")
-	}
+	requireGPGAgent(t)
 
 	// Generate two separate keyrings with different keys
 	signerHome := gpgTempHome(t)
@@ -763,5 +767,171 @@ func TestResolveLocalDepsRejectsInvalidDepName(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), `dep "--bad"`) {
 		t.Errorf("error should name the invalid dep, got: %v", err)
+	}
+}
+
+// TestBuildMarkerBindsCachedArchive verifies M2: a cached archive is reusable
+// only while it matches the build marker's recorded hash; tampering with the
+// archive makes it ineligible for reuse.
+func TestBuildMarkerBindsCachedArchive(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root: unprivilegedCommand refuses git")
+	}
+	dir := t.TempDir()
+	initTestRepo(t, dir, "pkgname=foo\npkgver=1.0\n")
+	archive := filepath.Join(dir, "foo-1.0-1-x86_64.pkg.tar.zst")
+	if err := os.WriteFile(archive, []byte{0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x01}, 0644); err != nil {
+		t.Fatal(err)
+	}
+	pkg := &Package{Name: "foo", Version: "1.0-1"}
+	if err := writeBuildMarker(dir, pkg, []string{archive}); err != nil {
+		t.Fatalf("writeBuildMarker: %v", err)
+	}
+	cached := []builtPackage{{Path: archive, Name: "foo", Version: "1.0-1"}}
+	if got := filterReusableByMarker(pkg, dir, cached); len(got) != 1 {
+		t.Fatalf("expected marker-bound archive to be reusable, got %d", len(got))
+	}
+	if err := os.WriteFile(archive, []byte{0x28, 0xB5, 0x2F, 0xFD, 0xFF, 0xFF}, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got := filterReusableByMarker(pkg, dir, cached); len(got) != 0 {
+		t.Fatalf("tampered archive must not be reusable, got %d", len(got))
+	}
+}
+
+// TestBuildMarkerRejectsStaleSourceOrMissingMarker verifies M2: no marker or a
+// marker from an older commit/PKGBUILD blocks cache reuse.
+func TestBuildMarkerRejectsStaleSourceOrMissingMarker(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root: unprivilegedCommand refuses git")
+	}
+	dir := t.TempDir()
+	initTestRepo(t, dir, "pkgname=foo\npkgver=1.0\n")
+	archive := filepath.Join(dir, "foo-1.0-1-x86_64.pkg.tar.zst")
+	if err := os.WriteFile(archive, []byte{0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x01}, 0644); err != nil {
+		t.Fatal(err)
+	}
+	pkg := &Package{Name: "foo", Version: "1.0-1"}
+	cached := []builtPackage{{Path: archive, Name: "foo", Version: "1.0-1"}}
+	if got := filterReusableByMarker(pkg, dir, cached); len(got) != 0 {
+		t.Fatalf("missing marker must reject reuse, got %d", len(got))
+	}
+	if err := writeBuildMarker(dir, pkg, []string{archive}); err != nil {
+		t.Fatal(err)
+	}
+	commitChange(t, dir, "update source")
+	if got := filterReusableByMarker(pkg, dir, cached); len(got) != 0 {
+		t.Fatalf("stale marker after source change must reject reuse, got %d", len(got))
+	}
+}
+
+// TestSyncAURRepoRejectsSymlinks verifies L6: a symlinked cache directory or a
+// symlinked .git is refused before any git command runs.
+func TestSyncAURRepoRejectsSymlinks(t *testing.T) {
+	root := t.TempDir()
+	target := t.TempDir()
+	link := filepath.Join(root, "pkg-link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := syncAURRepo("foo", link, true); err == nil || !strings.Contains(err.Error(), "symlinked cache path") {
+		t.Fatalf("expected symlinked cache path error, got: %v", err)
+	}
+	dir := filepath.Join(root, "pkg-dir")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(dir, ".git")); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncAURRepo("foo", dir, true); err == nil || !strings.Contains(err.Error(), "symlinked .git") {
+		t.Fatalf("expected symlinked .git error, got: %v", err)
+	}
+}
+
+// TestEditorIsSafeAllowlist verifies L2: only known editor binaries pass;
+// shells and interpreters are rejected so EDITOR=sh cannot run the PKGBUILD.
+func TestEditorIsSafeAllowlist(t *testing.T) {
+	for _, ed := range []string{"nano", "vim", "/usr/bin/vim", "micro", "nvim"} {
+		if !editorIsSafe(ed) {
+			t.Errorf("editorIsSafe(%q) = false, want true", ed)
+		}
+	}
+	for _, ed := range []string{"", "sh", "bash", "/bin/sh", "zsh", "fish", "python3", "perl", "nano -w", "vi;rm -rf /", "-nano"} {
+		if editorIsSafe(ed) {
+			t.Errorf("editorIsSafe(%q) = true, want false", ed)
+		}
+	}
+}
+
+// TestUnprivilegedGitCommandEnvAfterPrivilegePrefix verifies L7: the git
+// config overrides are passed as env(1) arguments, so they survive sudo's
+// env_reset, and are also present in the process environment.
+func TestUnprivilegedGitCommandEnvAfterPrivilegePrefix(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root: unprivilegedCommand requires SUDO_USER/DOAS_USER")
+	}
+	cmd, err := unprivilegedGitCommand("-C", ".", "status")
+	if err != nil {
+		t.Fatalf("unprivilegedGitCommand: %v", err)
+	}
+	args := strings.Join(cmd.Args, " ")
+	for _, want := range []string{"env", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null", "git"} {
+		if !strings.Contains(args, want) {
+			t.Errorf("git command args %q missing %q", args, want)
+		}
+	}
+	env := strings.Join(cmd.Env, "\n")
+	for _, want := range []string{"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null"} {
+		if !strings.Contains(env, want) {
+			t.Errorf("git command env missing %q", want)
+		}
+	}
+}
+
+// TestParseGPGStatusRequiresTrust verifies L3: a good signature from an
+// untrusted key is rejected; trusted/ultimate keys pass.
+func TestParseGPGStatusRequiresTrust(t *testing.T) {
+	cases := []struct {
+		name, out            string
+		good, valid, trusted bool
+	}{
+		{"untrusted key", "[GNUPG:] GOODSIG 1 Foo\n[GNUPG:] VALIDSIG ABC 2026-01-01\n[GNUPG:] TRUST_UNDEFINED 0 pgp\n", true, true, false},
+		{"trusted key", "[GNUPG:] GOODSIG 1 Foo\n[GNUPG:] VALIDSIG ABC 2026-01-01\n[GNUPG:] TRUST_FULLY 0 pgp\n", true, true, true},
+		{"ultimate trust", "[GNUPG:] GOODSIG 1 Foo\n[GNUPG:] VALIDSIG ABC 2026-01-01\n[GNUPG:] TRUST_ULTIMATE 0 pgp\n", true, true, true},
+		{"bad signature", "[GNUPG:] BADSIG 1 Foo\n[GNUPG:] TRUST_ULTIMATE 0 pgp\n", false, false, true},
+	}
+	for _, tc := range cases {
+		g, v, tr := parseGPGStatus(tc.out)
+		if g != tc.good || v != tc.valid || tr != tc.trusted {
+			t.Errorf("%s: parseGPGStatus = (%v,%v,%v), want (%v,%v,%v)", tc.name, g, v, tr, tc.good, tc.valid, tc.trusted)
+		}
+	}
+}
+
+// TestFetchABSUsesAspUnprivileged verifies M4: the asp path runs through the
+// unprivileged command wrapper and exports into a user-writable cache dir.
+func TestFetchABSUsesAspUnprivileged(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root: requires SUDO_USER/DOAS_USER for the unprivileged path")
+	}
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("SUDO_USER", "")
+	t.Setenv("DOAS_USER", "")
+	bin := t.TempDir()
+	script := "#!/bin/sh\nmkdir -p \"$2\"\nprintf 'pkgname=foo\\n' > \"$2/PKGBUILD\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "asp"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	dir, err := FetchABS("foo")
+	if err != nil {
+		t.Fatalf("FetchABS: %v", err)
+	}
+	if filepath.Base(dir) != "foo" {
+		t.Errorf("FetchABS returned %q, want path ending in foo", dir)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "PKGBUILD")); err != nil {
+		t.Errorf("expected PKGBUILD in %s: %v", dir, err)
 	}
 }

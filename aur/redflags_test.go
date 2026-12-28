@@ -71,7 +71,7 @@ package() {
 	}
 
 	output := captureStdout(t, func() {
-		if err := reviewPKGBUILD(pkgbuildPath); err != nil {
+		if err := reviewPKGBUILD(pkgbuildPath); err != nil && !strings.Contains(err.Error(), "review not completed") {
 			t.Fatalf("reviewPKGBUILD: %v", err)
 		}
 	})
@@ -132,7 +132,7 @@ package() {
 	}
 
 	output := captureStdout(t, func() {
-		if err := reviewPKGBUILD(pkgbuildPath); err != nil {
+		if err := reviewPKGBUILD(pkgbuildPath); err != nil && !strings.Contains(err.Error(), "review not completed") {
 			t.Fatalf("reviewPKGBUILD: %v", err)
 		}
 	})
@@ -168,7 +168,7 @@ build() {
 	}
 
 	output := captureStdout(t, func() {
-		if err := reviewPKGBUILD(pkgbuildPath); err != nil {
+		if err := reviewPKGBUILD(pkgbuildPath); err != nil && !strings.Contains(err.Error(), "review not completed") {
 			t.Fatalf("reviewPKGBUILD: %v", err)
 		}
 	})
@@ -202,7 +202,7 @@ build() {
 	}
 
 	output := captureStdout(t, func() {
-		if err := reviewPKGBUILD(pkgbuildPath); err != nil {
+		if err := reviewPKGBUILD(pkgbuildPath); err != nil && !strings.Contains(err.Error(), "review not completed") {
 			t.Fatalf("reviewPKGBUILD: %v", err)
 		}
 	})
@@ -234,7 +234,7 @@ func TestReviewPKGBUILDNoEscapeSequences(t *testing.T) {
 	}
 
 	output := captureStdout(t, func() {
-		if err := reviewPKGBUILD(pkgbuildPath); err != nil {
+		if err := reviewPKGBUILD(pkgbuildPath); err != nil && !strings.Contains(err.Error(), "review not completed") {
 			t.Fatalf("reviewPKGBUILD: %v", err)
 		}
 	})
@@ -315,5 +315,30 @@ func TestReviewPKGBUILDUpdateDiffPassthroughSanitized(t *testing.T) {
 	}
 	if !strings.Contains(output, "+pkgname=evil-pkg") {
 		t.Errorf("printable diff content missing, got:\n%s", output)
+	}
+}
+
+// TestReviewPKGBUILDNonInteractiveFailsClosed verifies M1: when stdin is not a
+// terminal and neither the editor nor the full-file view was shown, the review
+// gate does not pass silently — it returns an error and blocks the build.
+func TestReviewPKGBUILDNonInteractiveFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	pkgbuildPath := filepath.Join(dir, "PKGBUILD")
+	if err := os.WriteFile(pkgbuildPath, []byte("pkgname=foo\npkgver=1.0\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	devNull, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer devNull.Close()
+	origStdin := os.Stdin
+	os.Stdin = devNull
+	defer func() { os.Stdin = origStdin }()
+
+	if err := reviewPKGBUILD(pkgbuildPath); err == nil {
+		t.Fatal("expected reviewPKGBUILD to fail closed without a terminal, got nil")
+	} else if !strings.Contains(err.Error(), "review not completed") {
+		t.Errorf("expected 'review not completed' error, got: %v", err)
 	}
 }

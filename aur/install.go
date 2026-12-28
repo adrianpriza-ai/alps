@@ -1,6 +1,10 @@
 package aur
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -155,7 +159,8 @@ func buildInstallPlan(names []string) (*installPlan, error) {
 	for _, pkg := range ordered {
 		if conflicts := checkConflicts(pkg.Conflicts); len(conflicts) > 0 {
 			for _, conflict := range conflicts {
-				allConflicts = append(allConflicts, fmt.Sprintf("%s conflicts with %s", pkg.Name, conflict))
+				allConflicts = append(allConflicts, fmt.Sprintf("%s conflicts with %s",
+					ui.SanitizeRemote(pkg.Name), ui.SanitizeRemote(conflict)))
 			}
 		}
 	}
@@ -323,7 +328,11 @@ func reviewAURPKGBUILDs(plan *installPlan, arrow string) (map[string]string, err
 // gitHead returns the current HEAD commit of the git repository at dir, or
 // "" when dir is not a repository (or has no commits yet).
 func gitHead(dir string) string {
-	out, err := exec.Command("git", "-C", dir, "rev-parse", "HEAD").Output()
+	cmd, err := unprivilegedGitCommand("-C", dir, "rev-parse", "HEAD")
+	if err != nil {
+		return ""
+	}
+	out, err := cmd.Output()
 	if err != nil {
 		return ""
 	}
@@ -364,7 +373,11 @@ func verifyReviewedHeads(reviewed map[string]string) error {
 // complete file — e.g. when the shallow history no longer contains oldHead
 // and the diff cannot be computed.
 func reviewPKGBUILDUpdate(pkgDir, oldHead, arrow string) (bool, error) {
-	statOut, err := exec.Command("git", "-C", pkgDir, "--no-pager", "diff", "--stat", oldHead, "HEAD").Output()
+	statCmd, err := unprivilegedGitCommand("-C", pkgDir, "--no-pager", "diff", "--stat", oldHead, "HEAD")
+	if err != nil {
+		return false, nil
+	}
+	statOut, err := statCmd.Output()
 	if err != nil || strings.TrimSpace(string(statOut)) == "" {
 		return false, nil
 	}
@@ -398,11 +411,10 @@ func reviewPKGBUILDUpdate(pkgDir, oldHead, arrow string) (bool, error) {
 // terminal. Stderr carries git's own diagnostics, not PKGBUILD content, so it
 // stays unfiltered.
 func runPKGBUILDDiff(pkgDir, oldHead string) error {
-	cmd, err := unprivilegedCommand("git", "-C", pkgDir, "--no-pager", "diff", oldHead, "HEAD", "--", "PKGBUILD")
+	cmd, err := unprivilegedGitCommand("-C", pkgDir, "--no-pager", "diff", oldHead, "HEAD", "--", "PKGBUILD")
 	if err != nil {
 		return err
 	}
-	cmd.Env = safeMakepkgEnv()
 	cmd.Stdout = ui.NewSanitizingWriter(os.Stdout)
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
@@ -486,7 +498,7 @@ func removeMakeDeps(makeDeps []string, noConfirm bool, okStr string) error {
 	if len(toRemove) == 0 {
 		return nil
 	}
-	fmt.Printf("\n  :: Build dependencies installed during build: %s\n", strings.Join(toRemove, "  "))
+	fmt.Printf("\n  :: Build dependencies installed during build: %s\n", ui.SanitizeRemote(strings.Join(toRemove, "  ")))
 	if !noConfirm {
 		if !readYesNo("  Remove build dependencies?", false) {
 			return nil
@@ -519,7 +531,7 @@ func cleanupBuildCaches(builtDirs []string, noConfirm bool, okStr string) {
 	}
 	fmt.Printf("\n  :: Build caches:\n")
 	for _, dir := range builtDirs {
-		fmt.Printf("     %s\n", dir)
+		fmt.Printf("     %s\n", ui.SanitizeRemote(dir))
 	}
 	if !readYesNo("  Keep build caches?", false) {
 		for _, dir := range builtDirs {
@@ -648,9 +660,43 @@ func prefetchRepos(pkgs []*Package, syncFn repoSyncFunc) (map[string]bool, error
 	return synced, nil
 }
 
+// parseGPGStatus inspects gpg --status-fd output and reports whether the
+// signature is good, valid, and made by a trusted key. A bare GOODSIG (or a
+// zero exit status) is not enough: any key in the user's keyring can produce
+// it, so TRUST_FULLY or TRUST_ULTIMATE is required.
+func parseGPGStatus(out string) (goodSig, validSig, trusted bool) {
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "[GNUPG:] ") {
+			continue
+		}
+		fields := strings.Fields(strings.TrimPrefix(line, "[GNUPG:] "))
+		if len(fields) == 0 {
+			continue
+		}
+		switch fields[0] {
+		case "GOODSIG":
+			goodSig = true
+		case "VALIDSIG":
+			validSig = true
+		case "TRUST_FULLY", "TRUST_ULTIMATE":
+			trusted = true
+		case "BADSIG", "ERRSIG", "EXPKEYSIG", "REVKEYSIG", "NO_PUBKEY":
+			goodSig = false
+			validSig = false
+		}
+	}
+	return goodSig, validSig, trusted
+}
+
 // verifyPGPSignature checks the GPG signature of a built package.
 // AUR packages are user-produced content, so GPG verification is performed when a signature is present.
 // If the config option aur_require_gpg is set, a missing signature is treated as an error.
+//
+// gpg runs unprivileged with a sanitized environment (no root-run gpg reading
+// user files). Exit status 0 only proves the signature is cryptographically
+// valid for some key in the keyring, so the --status-fd lines must also show a
+// trusted key (TRUST_FULLY / TRUST_ULTIMATE).
 func verifyPGPSignature(pkgPath string) error {
 	// Look for a corresponding .sig file alongside the package
 	sigPath := pkgPath + ".sig"
@@ -661,21 +707,35 @@ func verifyPGPSignature(pkgPath string) error {
 		}
 		// Print a warning but allow the install to proceed, since most
 		// AUR PKGBUILDs don't produce detached signatures.
-		warnStderr("no GPG signature found for %s (this is common for AUR packages — proceed with caution)", filepath.Base(pkgPath))
+		warnStderr("no GPG signature found for %s (this is common for AUR packages — proceed with caution)", ui.SanitizeRemote(filepath.Base(pkgPath)))
 		return nil
 	}
-	// Verify the .sig against the package.
 	// Respect GNUPGHOME so tests can isolate verification to a temp keyring
 	// without polluting the user's default keyring.
-	cmd := exec.Command("gpg", "--verify", sigPath, pkgPath)
+	args := []string{"--status-fd=1", "--verify"}
 	if gnupgHome := os.Getenv("GNUPGHOME"); gnupgHome != "" {
-		cmd = exec.Command("gpg", "--homedir", gnupgHome, "--verify", sigPath, pkgPath)
+		args = append(args, "--homedir", gnupgHome)
 	}
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("GPG verification FAILED for %s:\n%s\n\nRefusing to install a package with an invalid signature.",
-			filepath.Base(pkgPath), string(out))
+	args = append(args, sigPath, pkgPath)
+	cmd, err := unprivilegedCommand("gpg", args...)
+	if err != nil {
+		return fmt.Errorf("cannot run gpg for %s: %w", filepath.Base(pkgPath), err)
 	}
-	fmt.Printf("  :: GPG signature verified for %s\n", filepath.Base(pkgPath))
+	cmd.Env = safeMakepkgEnv()
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	runErr := cmd.Run()
+	goodSig, validSig, trusted := parseGPGStatus(stdout.String())
+	if runErr != nil || !goodSig || !validSig || !trusted {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = "signature is invalid or made by an untrusted key"
+		}
+		return fmt.Errorf("GPG verification FAILED for %s:\n%s\n\nRefusing to install a package with an invalid or untrusted signature.",
+			filepath.Base(pkgPath), msg)
+	}
+	fmt.Printf("  :: GPG signature verified for %s\n", ui.SanitizeRemote(filepath.Base(pkgPath)))
 	return nil
 }
 
@@ -788,6 +848,11 @@ func buildPackage(pkg *Package, pkgDir string, noConfirm bool, synced map[string
 	if len(builtPkgs) == 0 {
 		return fmt.Errorf("makepkg produced no packages in %s", pkgDir)
 	}
+	// Bind the built archives to the reviewed commit and PKGBUILD so a cache
+	// reuse cannot install a swapped archive or an archive from older source.
+	if err := writeBuildMarker(pkgDir, pkg, builtPkgs); err != nil {
+		warnStderr("failed to write build marker for %s: %v", ui.SanitizeRemote(pkg.Name), err)
+	}
 	return installBuiltPackages(builtPkgs, noConfirm)
 }
 
@@ -813,15 +878,36 @@ func buildAndInstall(pkg *Package, noConfirm bool, synced map[string]bool) (stri
 	if err != nil {
 		return "", err
 	}
+	// Cached archives are only reusable when the checkout was already synced
+	// to the reviewed source, a build marker ties the archive to that commit
+	// and PKGBUILD, and the user explicitly opts in. Otherwise rebuild —
+	// --noconfirm never reuses cached output, and an unsynced cache dir (for
+	// example an AUR dep whose review was declined) may be stale.
+	depSynced := synced != nil && synced[pkg.Name]
+	if len(cached) > 0 && (noConfirm || !depSynced) {
+		cached = nil
+	}
 	if len(cached) > 0 {
-		useCached := true
-		if !noConfirm {
-			fmt.Printf("\n  :: Found built package for aur/%s %s (%d archive(s))\n",
-				ui.SanitizeRemote(pkg.Name), ui.SanitizeRemote(pkg.Version), len(cached))
+		cached = filterReusableByMarker(pkg, pkgDir, cached)
+	}
+	if len(cached) > 0 {
+		fmt.Printf("\n  :: Found built package for aur/%s %s (%d archive(s))\n",
+			ui.SanitizeRemote(pkg.Name), ui.SanitizeRemote(pkg.Version), len(cached))
+		for _, c := range cached {
+			fmt.Printf("     %s\n", ui.SanitizeRemote(c.Path))
+		}
+		useCached := readYesNo(fmt.Sprintf("  %s Install this existing build instead of rebuilding?", arrow), false)
+		if useCached {
+			missingSig := false
 			for _, c := range cached {
-				fmt.Printf("     %s\n", c.Path)
+				if _, err := os.Stat(c.Path + ".sig"); os.IsNotExist(err) {
+					missingSig = true
+					break
+				}
 			}
-			useCached = readYesNo(fmt.Sprintf("  %s Install this existing build instead of rebuilding?", arrow), true)
+			if missingSig {
+				useCached = readYesNo(fmt.Sprintf("  %s Cached archive has no GPG signature. Install it anyway?", arrow), false)
+			}
 		}
 		if useCached {
 			paths := make([]string, len(cached))
@@ -841,6 +927,125 @@ func buildAndInstall(pkg *Package, noConfirm bool, synced map[string]bool) (stri
 	}
 	fmt.Printf("  %s  %s installed\n", ok, ui.SanitizeRemote(pkg.Name))
 	return pkgDir, nil
+}
+
+// buildMarkerName is the file written into each AUR build directory after a
+// successful makepkg run. It binds the built archives to the reviewed commit
+// and PKGBUILD content so a cached archive cannot be silently swapped or
+// reused after the source changed.
+const buildMarkerName = ".alps-build-marker.json"
+
+type buildMarker struct {
+	Name           string            `json:"name"`
+	Version        string            `json:"version"`
+	Commit         string            `json:"commit"`
+	PKGBUILDSHA256 string            `json:"pkgbuild_sha256"`
+	ArchiveSHA256  map[string]string `json:"archive_sha256"`
+}
+
+func fileSHA256Hex(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func pkgbuildSHA256(dir string) (string, error) {
+	return fileSHA256Hex(filepath.Join(dir, "PKGBUILD"))
+}
+
+// writeBuildMarker records the reviewed commit, PKGBUILD hash and the hash of
+// each freshly built archive in dir.
+func writeBuildMarker(dir string, pkg *Package, archivePaths []string) error {
+	commit := gitHead(dir)
+	if commit == "" {
+		return fmt.Errorf("cannot bind build cache: no git HEAD in %s", dir)
+	}
+	pkgHash, err := pkgbuildSHA256(dir)
+	if err != nil {
+		return err
+	}
+	marker := buildMarker{
+		Name:           pkg.Name,
+		Version:        pkg.Version,
+		Commit:         commit,
+		PKGBUILDSHA256: pkgHash,
+		ArchiveSHA256:  make(map[string]string, len(archivePaths)),
+	}
+	for _, p := range archivePaths {
+		sum, err := fileSHA256Hex(p)
+		if err != nil {
+			return err
+		}
+		marker.ArchiveSHA256[filepath.Base(p)] = sum
+	}
+	data, err := json.Marshal(marker)
+	if err != nil {
+		return err
+	}
+	tmp := filepath.Join(dir, buildMarkerName+".tmp")
+	if err := os.WriteFile(tmp, data, 0644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(dir, buildMarkerName))
+}
+
+func readBuildMarker(dir string) (*buildMarker, error) {
+	data, err := os.ReadFile(filepath.Join(dir, buildMarkerName))
+	if err != nil {
+		return nil, err
+	}
+	var m buildMarker
+	if err := json.Unmarshal(data, &m); err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
+// filterReusableByMarker keeps only cached archives that are bound to the
+// current reviewed checkout (same commit and PKGBUILD bytes) by a build-time
+// marker, and whose content still matches the recorded hash.
+func filterReusableByMarker(pkg *Package, pkgDir string, cached []builtPackage) []builtPackage {
+	if len(cached) == 0 {
+		return nil
+	}
+	marker, err := readBuildMarker(pkgDir)
+	if err != nil {
+		warnStderr("cached build for %s has no valid build marker (%v); rebuilding", ui.SanitizeRemote(pkg.Name), err)
+		return nil
+	}
+	commit := gitHead(pkgDir)
+	pkgHash, err := pkgbuildSHA256(pkgDir)
+	if err != nil {
+		return nil
+	}
+	if marker.Name != pkg.Name || marker.Version != pkg.Version ||
+		commit == "" || marker.Commit != commit || marker.PKGBUILDSHA256 != pkgHash {
+		warnStderr("cached build for %s does not match the reviewed source; rebuilding", ui.SanitizeRemote(pkg.Name))
+		return nil
+	}
+	var kept []builtPackage
+	for _, c := range cached {
+		want, ok := marker.ArchiveSHA256[filepath.Base(c.Path)]
+		if !ok {
+			continue
+		}
+		got, err := fileSHA256Hex(c.Path)
+		if err != nil || got != want {
+			continue
+		}
+		kept = append(kept, c)
+	}
+	if len(kept) == 0 {
+		warnStderr("cached build for %s is not bound to the reviewed source; rebuilding", ui.SanitizeRemote(pkg.Name))
+	}
+	return kept
 }
 
 // findReusableBuiltPackage returns every cached archive in pkgDir that matches
@@ -872,7 +1077,7 @@ func findReusableBuiltPackage(pkg *Package, pkgDir string) ([]builtPackage, erro
 		// no external tool, and is sufficient for "this looks like a
 		// real .pkg.tar.*".
 		if err := validatePackageArchive(path); err != nil {
-			warnStderr("cached package %s is corrupted (%v), skipping", filepath.Base(path), err)
+			warnStderr("cached package %s is corrupted (%v), skipping", ui.SanitizeRemote(filepath.Base(path)), err)
 			continue
 		}
 		built, err := inspectBuiltPackage(path)
@@ -1006,7 +1211,11 @@ func installBuiltPackage(path string, noConfirm bool) error {
 // matches the expected AUR origin exactly. This prevents silent source
 // hijack via ~/.gitconfig URL rewriting or DNS manipulation.
 func verifyAURRemote(pkgDir, expectedURL string) error {
-	out, err := exec.Command("git", "-C", pkgDir, "remote", "get-url", "origin").Output()
+	cmd, err := unprivilegedGitCommand("-C", pkgDir, "remote", "get-url", "origin")
+	if err != nil {
+		return fmt.Errorf("failed to read git remote for %s: %w", pkgDir, err)
+	}
+	out, err := cmd.Output()
 	if err != nil {
 		return fmt.Errorf("failed to read git remote for %s: %w", pkgDir, err)
 	}
@@ -1041,11 +1250,10 @@ func Clone(pkgName string) error {
 
 	s := config.LoadCached().Style
 	fmt.Printf("  %s cloning %s from AUR...\n", s.SymArrow, pkgName)
-	cmd, err := unprivilegedCommand("git", "clone", "--depth=1", gitURL, targetDir)
+	cmd, err := unprivilegedGitCommand("clone", "--depth=1", gitURL, targetDir)
 	if err != nil {
 		return err
 	}
-	cmd.Env = aurGitEnv()
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
@@ -1076,6 +1284,25 @@ func aurGitEnv() []string {
 	)
 }
 
+// unprivilegedGitCommand creates a git command that drops privileges (when
+// invoked via sudo/doas) and disables user/system git config. The config
+// overrides are passed as `env VAR=...` arguments after the sudo/doas prefix,
+// not only in cmd.Env: sudo's env_reset can strip environment variables set on
+// the sudo process before git starts.
+func unprivilegedGitCommand(args ...string) (*exec.Cmd, error) {
+	gitArgs := append([]string{
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_CONFIG_SYSTEM=/dev/null",
+		"git",
+	}, args...)
+	cmd, err := unprivilegedCommand("env", gitArgs...)
+	if err != nil {
+		return nil, err
+	}
+	cmd.Env = aurGitEnv()
+	return cmd, nil
+}
+
 // syncAURRepo ensures pkgDir holds a fresh checkout of pkgName's AUR
 // repository: an existing checkout is verified (remote URL) and fetched,
 // otherwise a shallow clone is created.
@@ -1087,9 +1314,31 @@ func syncAURRepo(pkgName, pkgDir string, quiet bool) error {
 	var _, _, arrow = configSymbols()
 
 	gitURL := fmt.Sprintf("https://aur.archlinux.org/%s.git", pkgName)
-	if _, err := os.Stat(filepath.Join(pkgDir, ".git")); err == nil {
+	// The package cache is user-writable, so never follow a symlink planted at
+	// the cache path or at .git: git would then fetch/reset in another
+	// directory. A plain .git file (worktree) is still treated as "not a repo".
+	dirInfo, dirErr := os.Lstat(pkgDir)
+	if dirErr == nil {
+		if dirInfo.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to use symlinked cache path %s", pkgDir)
+		}
+		if !dirInfo.IsDir() {
+			return fmt.Errorf("refusing to use non-directory cache path %s", pkgDir)
+		}
+	}
+	hasGitDir := false
+	if dirErr == nil {
+		if gi, err := os.Lstat(filepath.Join(pkgDir, ".git")); err == nil {
+			if gi.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("refusing to use symlinked .git in %s", pkgDir)
+			}
+			hasGitDir = gi.IsDir()
+		}
+	}
+
+	if hasGitDir {
 		if !quiet {
-			fmt.Printf("  %s updating %s...\n", arrow, pkgName)
+			fmt.Printf("  %s updating %s...\n", arrow, ui.SanitizeRemote(pkgName))
 		}
 
 		// Verify the remote URL BEFORE fetching to prevent communicating
@@ -1101,22 +1350,20 @@ func syncAURRepo(pkgName, pkgDir string, quiet bool) error {
 
 		// Fetch the latest commit — use HEAD instead of hardcoding master
 		// to support AUR repos with different default branches.
-		fetch, err := unprivilegedCommand("git", "-C", pkgDir, "fetch", "--depth=1", "origin", "HEAD")
+		fetch, err := unprivilegedGitCommand("-C", pkgDir, "fetch", "--depth=1", "origin", "HEAD")
 		if err != nil {
 			return err
 		}
-		fetch.Env = aurGitEnv()
 		fetch.Stdout = nil
 		fetch.Stderr = stderrFor(quiet)
 		if err := fetch.Run(); err != nil {
 			return fmt.Errorf("git fetch failed for %s: %w", pkgName, err)
 		}
 
-		reset, err := unprivilegedCommand("git", "-C", pkgDir, "reset", "--hard", "FETCH_HEAD")
+		reset, err := unprivilegedGitCommand("-C", pkgDir, "reset", "--hard", "FETCH_HEAD")
 		if err != nil {
 			return err
 		}
-		reset.Env = aurGitEnv()
 		reset.Stdout = nil
 		reset.Stderr = stderrFor(quiet)
 		if err := reset.Run(); err != nil {
@@ -1125,7 +1372,7 @@ func syncAURRepo(pkgName, pkgDir string, quiet bool) error {
 		return nil
 	}
 
-	if _, err := os.Stat(pkgDir); err == nil {
+	if dirErr == nil {
 		os.RemoveAll(pkgDir)
 	}
 	if err := os.MkdirAll(filepath.Dir(pkgDir), 0755); err != nil {
@@ -1135,11 +1382,10 @@ func syncAURRepo(pkgName, pkgDir string, quiet bool) error {
 	if !quiet {
 		fmt.Printf("  %s cloning %s...\n", arrow, gitURL)
 	}
-	cmd, err := unprivilegedCommand("git", "clone", "--depth=1", gitURL, pkgDir)
+	cmd, err := unprivilegedGitCommand("clone", "--depth=1", gitURL, pkgDir)
 	if err != nil {
 		return err
 	}
-	cmd.Env = aurGitEnv()
 	cmd.Stdout = nil
 	cmd.Stderr = stderrFor(quiet)
 	if err := cmd.Run(); err != nil {
@@ -1204,7 +1450,7 @@ func reviewAndConfirmLocalBuild(pkgbuildPath string, noConfirm bool, arrow strin
 }
 
 func runMakepkg(dir string, pkgname string, noConfirm bool, arrow, ok string) error {
-	fmt.Printf("\n  %s building %s from local PKGBUILD...\n\n", arrow, pkgname)
+	fmt.Printf("\n  %s building %s from local PKGBUILD...\n\n", arrow, ui.SanitizeRemote(pkgname))
 	if err := priv.Invalidate(); err != nil {
 		warnStderr("failed to invalidate sudo credentials before makepkg: %v", err)
 	}
@@ -1240,7 +1486,7 @@ func runMakepkg(dir string, pkgname string, noConfirm bool, arrow, ok string) er
 		return err
 	}
 
-	fmt.Printf("  %s  %s built and installed\n", ok, pkgname)
+	fmt.Printf("  %s  %s built and installed\n", ok, ui.SanitizeRemote(pkgname))
 	return nil
 }
 
@@ -1265,7 +1511,7 @@ func BuildLocal(dir string, noConfirm bool) error {
 	fmt.Println()
 	fmt.Printf("  %s  Building from a local PKGBUILD — review before proceeding.\n", warn)
 	fmt.Println()
-	fmt.Printf("  :: Building local package: %s\n", pkgname)
+	fmt.Printf("  :: Building local package: %s\n", ui.SanitizeRemote(pkgname))
 
 	allDeps := append(deps, makedeps...)
 	repoDeps, aurOrdered, err := resolveLocalDeps(allDeps, newPkgCache(), warn)
@@ -1317,7 +1563,8 @@ func BuildLocal(dir string, noConfirm bool) error {
 	for _, pkg := range aurOrdered {
 		if conflicts := checkConflicts(pkg.Conflicts); len(conflicts) > 0 {
 			for _, conflict := range conflicts {
-				allConflicts = append(allConflicts, fmt.Sprintf("%s conflicts with %s", pkg.Name, conflict))
+				allConflicts = append(allConflicts, fmt.Sprintf("%s conflicts with %s",
+					ui.SanitizeRemote(pkg.Name), ui.SanitizeRemote(conflict)))
 			}
 		}
 	}
@@ -1332,10 +1579,10 @@ func BuildLocal(dir string, noConfirm bool) error {
 
 	var builtDirs []string
 	for _, aurPkg := range aurOrdered {
-		fmt.Printf("\n  %s building AUR dep: %s\n", arrow, aurPkg.Name)
+		fmt.Printf("\n  %s building AUR dep: %s\n", arrow, ui.SanitizeRemote(aurPkg.Name))
 		pkgDir, err := buildAndInstall(aurPkg, noConfirm, depSynced)
 		if err != nil {
-			return fmt.Errorf("failed to build dep %s: %w", aurPkg.Name, err)
+			return fmt.Errorf("failed to build dep %s: %w", ui.SanitizeRemote(aurPkg.Name), err)
 		}
 		if pkgDir != "" {
 			builtDirs = append(builtDirs, pkgDir)
@@ -1351,6 +1598,27 @@ func BuildLocal(dir string, noConfirm bool) error {
 	return nil
 }
 
+// createUserDir creates dir owned by the invoking user. Under sudo/doas the
+// helper commands run as the invoking user, so the cache directory they write
+// into must not be a root-owned directory they cannot enter.
+func createUserDir(dir string) error {
+	if os.Geteuid() == 0 {
+		cmd, err := unprivilegedCommand("mkdir", "-p", "--", dir)
+		if err != nil {
+			return err
+		}
+		cmd.Env = safeMakepkgEnv()
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("failed to create dir %s: %w: %s", dir, err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return fmt.Errorf("failed to create dir: %w", err)
+	}
+	return nil
+}
+
 // FetchABS downloads a PKGBUILD from the Arch Build System.
 func FetchABS(pkgName string) (string, error) {
 	if err := validatePkgName(pkgName); err != nil {
@@ -1362,17 +1630,25 @@ func FetchABS(pkgName string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if _, err := os.Stat(outDir); err == nil {
-		os.RemoveAll(outDir)
+	if _, err := os.Lstat(outDir); err == nil {
+		if err := os.RemoveAll(outDir); err != nil {
+			return "", fmt.Errorf("failed to clear dir: %w", err)
+		}
 	}
-	if err := os.MkdirAll(outDir, 0755); err != nil {
-		return "", fmt.Errorf("failed to create dir: %w", err)
+	if err := createUserDir(outDir); err != nil {
+		return "", err
 	}
 
-	// asp is cleaner when available; no git required for this path
+	// asp is cleaner when available; no git required for this path.
+	// Runs unprivileged so root never executes a user-path tool or writes
+	// root-owned files into the user's cache.
 	if _, err := exec.LookPath("asp"); err == nil {
-		fmt.Printf("  %s fetching %s from ABS via asp...\n", arrow, pkgName)
-		cmd := exec.Command("asp", "export", pkgName)
+		fmt.Printf("  %s fetching %s from ABS via asp...\n", arrow, ui.SanitizeRemote(pkgName))
+		cmd, err := unprivilegedCommand("asp", "export", pkgName)
+		if err != nil {
+			return "", err
+		}
+		cmd.Env = safeMakepkgEnv()
 		cmd.Dir = outDir
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
@@ -1391,12 +1667,11 @@ func FetchABS(pkgName string) (string, error) {
 		return "", fmt.Errorf("asp not found and git unavailable for fallback: %w", err)
 	}
 	gitURL := fmt.Sprintf("%s%s.git", absGitLab, pkgName)
-	fmt.Printf("  %s fetching %s from Arch GitLab...\n", arrow, pkgName)
-	cmd, err := unprivilegedCommand("git", "clone", "--depth=1", gitURL, outDir)
+	fmt.Printf("  %s fetching %s from Arch GitLab...\n", arrow, ui.SanitizeRemote(pkgName))
+	cmd, err := unprivilegedGitCommand("clone", "--depth=1", gitURL, outDir)
 	if err != nil {
 		return "", err
 	}
-	cmd.Env = safeMakepkgEnv()
 	cmd.Stdout = nil
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
@@ -1545,23 +1820,38 @@ func reviewPKGBUILD(path string) error {
 	if editor == "" || !editorIsSafe(editor) {
 		editor = "nano"
 	}
+	reviewed := false
 	if readYesNo(fmt.Sprintf("  Open PKGBUILD in editor (%s)?", editor), false) {
 		// Under sudo/doas the editor runs as the invoking user, not root.
 		cmd, err := unprivilegedCommand(editor, path)
 		if err != nil {
-			cmd = exec.Command(editor, path)
+			return fmt.Errorf("cannot launch editor safely: %w", err)
 		}
 		cmd.Stdin = os.Stdin
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
-		cmd.Run()
-	} else {
-		if readYesNo("  View full PKGBUILD in terminal?", false) {
+		if err := cmd.Run(); err != nil {
+			warnStderr("editor %s failed: %v", editor, err)
+		} else {
+			reviewed = true
+		}
+	}
+	if !reviewed {
+		// Full-file view defaults to Yes so pressing Enter shows the content.
+		if readYesNo("  View full PKGBUILD in terminal?", true) {
 			fmt.Println()
 			for _, line := range lines {
 				fmt.Printf("  %s\n", line)
 			}
 			fmt.Println()
+			reviewed = true
+		}
+	}
+	if !reviewed {
+		// Declining to view the file is not a review: require an explicit
+		// acknowledgement, defaulting to No so a bare Enter aborts.
+		if !readYesNo("  You did not view the PKGBUILD. Confirm you reviewed it yourself and want to continue?", false) {
+			return fmt.Errorf("PKGBUILD review not completed")
 		}
 	}
 	return nil

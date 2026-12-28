@@ -1,6 +1,7 @@
 package aur
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"net/http"
@@ -357,6 +358,29 @@ func TestAURHTTPClientRedirectPolicy(t *testing.T) {
 			t.Errorf("expected 10-redirect cap error, got: %v", err)
 		}
 	})
+}
+
+// --- fetchRPC response size cap ---
+
+func TestFetchRPCLimitedBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(strings.Repeat("x", maxRPCBody+1)))
+	}))
+	defer srv.Close()
+
+	origClient := aurHTTPClient
+	testURL, _ := url.Parse(srv.URL)
+	aurHTTPClient = &http.Client{Transport: &testServerTransport{target: testURL}}
+	defer func() { aurHTTPClient = origClient }()
+
+	_, err := fetchRPC(context.Background(), "https://aur.archlinux.org/rpc/v5/info/foo")
+	if err == nil {
+		t.Fatal("expected error for oversized AUR response, got nil")
+	}
+	if !strings.Contains(err.Error(), "exceeds") {
+		t.Errorf("expected size-limit error, got: %v", err)
+	}
 }
 
 // --- aurCacheDir path traversal ---
