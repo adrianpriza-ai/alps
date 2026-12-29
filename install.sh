@@ -45,7 +45,7 @@ die()   { printf "  ${RED}${SYM_ERR}${RST}  %s\n" "$1" >&2; exit 1; }
 http_get() {
     _http_get_url="$1"
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL "$_http_get_url"
+        curl -fsSL --proto '=https' --proto-redir '=https' "$_http_get_url"
     elif command -v wget >/dev/null 2>&1; then
         wget -qO- "$_http_get_url"
     else
@@ -57,12 +57,19 @@ download_file() {
     _download_url="$1"
     _download_dest="$2"
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL "$_download_url" -o "$_download_dest"
+        curl -fsSL --proto '=https' --proto-redir '=https' "$_download_url" -o "$_download_dest"
     elif command -v wget >/dev/null 2>&1; then
         wget -qO "$_download_dest" "$_download_url"
     else
         die "Neither curl nor wget is installed."
     fi
+}
+
+validate_version() {
+    case "$1" in
+        v[0-9]*) return 0 ;;
+    esac
+    return 1
 }
 
 verify_checksum() {
@@ -73,17 +80,26 @@ verify_checksum() {
     
     info "Verifying checksum..."
     if ! download_file "$BASE_URL/SHA256SUMS" "$sha_tmp" 2>/dev/null; then
-        warn "Could not download SHA256SUMS for verification. Skipping checksum check."
         rm -f "$sha_tmp"
-        return 0
+        die "Could not download SHA256SUMS for verification."
     fi
     
-    expected_sha=$(awk -v name="$file_name" '$2 == name || $2 == "./" name { print $1; exit }' "$sha_tmp")
+    expected_sha=$(awk -v name="$file_name" '{
+        f = $2
+        sub(/^\*/, "", f)
+        sub(/^\.\//, "", f)
+        if (f == name) { print $1; exit }
+    }' "$sha_tmp")
+    rm -f "$sha_tmp"
     
     if [ -z "$expected_sha" ]; then
-        warn "Checksum for $file_name not found in SHA256SUMS. Skipping check."
-        rm -f "$sha_tmp"
-        return 0
+        die "Checksum for $file_name not found in SHA256SUMS."
+    fi
+    case "$expected_sha" in
+        *[!0-9a-fA-F]*) die "Checksum entry for $file_name is not valid hex." ;;
+    esac
+    if [ "${#expected_sha}" -ne 64 ]; then
+        die "Checksum entry for $file_name has the wrong length."
     fi
     
     if command -v sha256sum >/dev/null 2>&1; then
@@ -91,12 +107,8 @@ verify_checksum() {
     elif command -v shasum >/dev/null 2>&1; then
         actual_sha=$(shasum -a 256 "$file_path" | cut -d' ' -f1)
     else
-        warn "Neither sha256sum nor shasum is installed. Skipping checksum verification."
-        rm -f "$sha_tmp"
-        return 0
+        die "Neither sha256sum nor shasum is installed; cannot verify checksum."
     fi
-    
-    rm -f "$sha_tmp"
     
     if [ "$actual_sha" != "$expected_sha" ]; then
         die "Checksum verification failed! The downloaded file may be corrupted or tampered with."
@@ -188,16 +200,18 @@ detect_arch() {
 
 get_latest_version() {
     ver=""
-    ver=$(http_get "$API_URL" 2>/dev/null | grep '"tag_name"' | head -1 | sed 's/.*"tag_name": *"\([^"]*\)".*/\1/')
-    if [ -z "$ver" ]; then
-        ver=$(http_get "https://github.com/$REPO/releases/latest" 2>/dev/null | grep -o 'releases/tag/[^"]*' | head -1 | sed 's|.*/||')
+    ver=$(http_get "$API_URL" 2>/dev/null | grep '"tag_name"' | head -1 | sed 's/.*"tag_name": *"\([^"]*\)".*/\1/' || true)
+    if ! validate_version "$ver"; then
+        ver=$(http_get "https://github.com/$REPO/releases/latest" 2>/dev/null | grep -o 'releases/tag/[^"]*' | head -1 | sed 's|.*/||' || true)
     fi
-    echo "$ver"
+    if validate_version "$ver"; then
+        echo "$ver"
+    fi
 }
 
 get_installed_version() {
     command -v alps >/dev/null 2>&1 || return 0
-    alps version 2>/dev/null | grep -o 'v[0-9][^ ]*' | head -1
+    alps version 2>/dev/null | tr -d '\000-\037' | grep -o 'v[0-9][0-9A-Za-z.+-]*' | head -1 || true
 }
 
 setup_path() {
@@ -393,18 +407,12 @@ install_arch_pacman() {
     
     pkgbuild_path="$tmp_dir/PKGBUILD"
     
-    if [ -f "PKGBUILD" ]; then
-        info "Using local PKGBUILD..."
-        cp "PKGBUILD" "$pkgbuild_path"
-    else
-        info "Downloading PKGBUILD..."
-        if ! download_file "$SITE_URL/PKGBUILD" "$pkgbuild_path" 2>/dev/null && \
-           ! download_file "https://raw.githubusercontent.com/$REPO/main/PKGBUILD" "$pkgbuild_path" 2>/dev/null && \
-           ! download_file "https://raw.githubusercontent.com/$REPO/master/PKGBUILD" "$pkgbuild_path" 2>/dev/null; then
-            warn "Could not download PKGBUILD. Falling back to binary installation."
-            rm -rf "$tmp_dir"
-            return 1
-        fi
+    info "Downloading PKGBUILD..."
+    if ! download_file "$SITE_URL/PKGBUILD" "$pkgbuild_path" 2>/dev/null && \
+       ! download_file "https://raw.githubusercontent.com/$REPO/pages/PKGBUILD" "$pkgbuild_path" 2>/dev/null; then
+        warn "Could not download PKGBUILD. Falling back to binary installation."
+        rm -rf "$tmp_dir"
+        return 1
     fi
 
     # The PKGBUILD pins URLs and checksums to its own pkgver; do not rewrite
@@ -475,15 +483,18 @@ install_alpine_apk() {
             warn "Could not generate abuild keys. Falling back to binary installation."
             return 1
         fi
-        if [ "$(id -u)" -eq 0 ] || [ -n "$SUDO" ]; then
-            _key_sudo=""
-            [ "$(id -u)" -eq 0 ] || _key_sudo="$SUDO"
-            $_key_sudo mkdir -p /etc/apk/keys 2>/dev/null || true
-            for pub in "$key_home"/.abuild/*.pub; do
-                [ -f "$pub" ] || continue
-                $_key_sudo cp -f "$pub" /etc/apk/keys/ 2>/dev/null || true
-            done
-        fi
+    fi
+
+    # Make sure the abuild public key is trusted even when the key already
+    # existed (for example after a key rotation).
+    if [ "$(id -u)" -eq 0 ] || [ -n "$SUDO" ]; then
+        _key_sudo=""
+        [ "$(id -u)" -eq 0 ] || _key_sudo="$SUDO"
+        $_key_sudo mkdir -p /etc/apk/keys 2>/dev/null || true
+        for pub in "$key_home"/.abuild/*.pub; do
+            [ -f "$pub" ] || continue
+            $_key_sudo cp -f "$pub" /etc/apk/keys/ 2>/dev/null || true
+        done
     fi
 
     tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/alps-apk-XXXXXX")
@@ -494,18 +505,12 @@ install_alpine_apk() {
 
     apkbuild_path="$tmp_dir/APKBUILD"
 
-    if [ -f "APKBUILD" ]; then
-        info "Using local APKBUILD..."
-        cp "APKBUILD" "$apkbuild_path"
-    else
-        info "Downloading APKBUILD..."
-        if ! download_file "$SITE_URL/APKBUILD" "$apkbuild_path" 2>/dev/null && \
-           ! download_file "https://raw.githubusercontent.com/$REPO/main/APKBUILD" "$apkbuild_path" 2>/dev/null && \
-           ! download_file "https://raw.githubusercontent.com/$REPO/master/APKBUILD" "$apkbuild_path" 2>/dev/null; then
-            warn "Could not download APKBUILD. Falling back to binary installation."
-            rm -rf "$tmp_dir"
-            return 1
-        fi
+    info "Downloading APKBUILD..."
+    if ! download_file "$SITE_URL/APKBUILD" "$apkbuild_path" 2>/dev/null && \
+       ! download_file "https://raw.githubusercontent.com/$REPO/pages/APKBUILD" "$apkbuild_path" 2>/dev/null; then
+        warn "Could not download APKBUILD. Falling back to binary installation."
+        rm -rf "$tmp_dir"
+        return 1
     fi
 
     apkbuild_ver=$(sed -n 's/^pkgver=//p' "$apkbuild_path" | head -1)
@@ -689,7 +694,7 @@ main() {
     fi
 
     LATEST=$(get_latest_version)
-    [ -n "$LATEST" ] || die "Could not fetch latest version from GitHub"
+    validate_version "$LATEST" || die "Could not fetch latest version from GitHub"
 
     INSTALLED=$(get_installed_version)
 
