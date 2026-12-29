@@ -1,5 +1,5 @@
 // Global variable to hold version, default is the static fallback from HTML
-window.alpsVersion = 'v1.0';
+window.alpsVersion = 'v1.2.2';
 
 // Copy to clipboard function
 function copyInstall(btn) {
@@ -26,7 +26,7 @@ function setArch(btn, type, arch) {
   const text = document.getElementById('dl-' + type + '-text');
   if (!link || !text) return;
   
-  const v = window.alpsVersion || 'v1.0';
+  const v = window.alpsVersion || 'v1.2.2';
   const pureV = v.replace(/^v/, '');
   
   if (type === 'deb') {

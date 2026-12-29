@@ -1,0 +1,382 @@
+ALPS — Advanced Linux Package System
+=====================================
+Version   : v1.2.2
+Author    : adrianpriza-ai
+License   : MIT
+Language  : Go 1.22+
+Module    : github.com/adrianpriza-ai/alps
+
+GitHub    : https://github.com/adrianpriza-ai/alps
+Releases  : https://github.com/adrianpriza-ai/alps/releases
+Website   : https://alps-project.pages.dev
+AUR pkg   : https://aur.archlinux.org/packages/alps-pm
+alps-more : https://github.com/adrianpriza-ai/alps-more (primary)
+            https://codeberg.org/moreland/alps-more (fallback)
+
+---
+WHAT ALPS IS
+---
+Unified CLI frontend for Linux package managers: apt, apt-get, dnf, pacman, zypper, apk.
+Built-in AUR, Flatpak, Snap support + cross-distro script repo (alps-more).
+Does NOT replace package managers — calls the real one.
+
+Supported environments:
+  - Linux distros (apt/dnf/pacman/zypper/apk-based)
+  - Termux on Android (no sudo, $PREFIX paths)
+  - macOS (Homebrew integration)
+  - WSL (Windows Subsystem for Linux)
+
+---
+INSTALLATION
+---
+# One-line install (auto-detects platform)
+curl -fsSL https://alps-project.pages.dev/install.sh | sh
+# or
+wget -qO- https://alps-project.pages.dev/install.sh | sh
+
+# From source (Go 1.22+)
+git clone https://github.com/adrianpriza-ai/alps
+cd alps && make install
+
+# Manual build
+go build -o alps . && sudo cp alps /usr/local/bin/alps
+
+# Pre-compiled: amd64, arm64, armv7 — see Releases page
+
+---
+SHELL COMPLETION
+---
+Fish : alps completion fish > ~/.config/fish/completions/alps.fish
+Bash : alps completion bash | sudo tee /usr/share/bash/completions/alps > /dev/null
+Zsh  : alps completion zsh | sudo tee "${fpath[1]}/_alps" > /dev/null
+
+Completion is environment-aware:
+  - AUR: only on Arch-based systems
+  - Snap: only on Debian/Ubuntu
+  - Termux: no aur/snap
+  - repo install/remove/search: live from main.txt cache
+  - aur install/search: from ~/.cache/alps/aur-names.txt
+
+---
+GLOBAL FLAGS
+---
+-n, --dry-run     : Preview actions without making changes (all subsystems)
+-y, --noconfirm  : Skip confirmation (main package managers only: apt, pacman, dnf, zypper, apk)
+                  NOT supported for: aur, repo, flatpak, snap (always requires confirmation)
+
+---
+NO-ARGS DIAGNOSTIC
+---
+Running `alps` with no args prints system overview:
+  system   : Ubuntu 24.04 LTS
+  backend  : apt
+  extras   : flatpak, snap
+  more     : N package(s) installed via alps-more
+
+---
+COMMANDS — CORE
+---
+alps install <pkg>       Install from repo/AUR/alps-more (auto-detected)
+alps remove <pkg>        Remove package
+alps purge <pkg>         Remove package + config/data
+alps search <query>      Search repo + AUR simultaneously
+alps show <pkg>          Show package info
+alps list                List installed packages
+alps update              Update package database
+alps upgrade             Upgrade system + AUR packages
+alps full-upgrade        Sync repos + upgrade all
+alps autoremove          Remove orphaned deps
+alps autoclean           Clean package cache
+alps clean               Clean all cached packages
+alps edit-sources        Edit package sources
+alps completion <shell>  Generate shell completion
+alps config-show         Show active config/paths/style
+alps aliases             List active aliases
+alps help                Show help
+alps version             Show version
+
+Unknown commands → error (NOT passed to backend)
+
+---
+COMMANDS — REPO (alps-more)
+---
+alps repo update           Refresh cache from fastest mirror
+alps repo list             List available packages for distro
+alps repo list installed   List installed alps-more packages
+alps repo list remove     List stale packages (no longer in repo)
+alps repo install <pkg>   Validate + install from alps-more
+alps repo install <url>   Install from GitHub/GitLab/Codeberg URL
+alps repo remove <pkg>    Run remove_begin, unmark from installed
+alps repo purge <pkg>     Run remove_begin + purge_begin
+alps repo search <query>  Search by name/desc (case-insensitive)
+alps repo upgrade [pkg]   Upgrade one or all installed
+alps repo clean            Remove build cache
+
+remove  → runs remove_begin only
+purge   → runs remove_begin then purge_begin (also deletes config/data)
+
+---
+COMMANDS — AUR (Arch-based only)
+---
+alps aur install <pkg>       Install from AUR with full dep resolution
+alps aur search <query>       Search AUR (multi-word narrowing)
+alps aur list                 List installed AUR packages
+alps aur remove <pkg>         Remove via pacman -R
+alps aur clean                Remove build cache (~/.cache/alps/aur/)
+alps aur build-local [dir]    Build from local PKGBUILD
+alps aur fetch-abs <pkg>     Fetch official PKGBUILD (asp or Arch GitLab)
+
+AUR install workflow:
+  1. Try pacman -S first → not found → query AUR API
+  2. Use yay if available; else makepkg path
+  3. Resolve full recursive AUR dep tree (topological order)
+  4. All PKGBUILDs shown for review before build
+  5. Single confirm covers entire build plan
+  6. Unknown dep → show up to 5 candidates
+  7. Uses pacman -T for accurate dep checking (handles provides/virtuals)
+  8. Makedep cleanup offered at end
+
+---
+COMMANDS — SNAP (Debian/Ubuntu only)
+---
+alps snap install/remove/search/list/update <pkg>
+
+Auto-fallback: when apt can't find package, ALPS offers snap.
+Blocked if /etc/apt/preferences.d/nosnap.pref exists.
+
+---
+COMMANDS — FLATPAK (all distros)
+---
+alps flatpak install/remove/search/list/update <pkg>
+
+Uses Flathub by default.
+
+---
+COMMAND RESOLUTION — 3-TIER SYSTEM
+---
+Tier 1 — Hard command     : exact built-in (install, repo, aur, …)
+Tier 2 — Config alias     : user-defined in config
+Tier 3 — Default alias    : built-in shorts (ins, rm, se, fp, …)
+
+hardCommands: version, --version, help, --help, -h, aliases, config-show,
+  completion, repo, aur, flatpak, snap, install, remove, purge, update,
+  upgrade, full-upgrade, search, show, list, autoremove, autoclean,
+  clean, edit-sources
+
+---
+DEFAULT ALIASES
+---
+Top-level: ins→install, rm→remove, pu→purge, up→update, ug→upgrade,
+           fug→full-upgrade, se→search, sh→show, ls→list, au→autoremove,
+           ac→autoclean, cl→clean, ed→edit-sources, fp→flatpak, sk→snap
+
+Subcommand-only: bl→build-local, fa→fetch-abs, abs→fetch-abs (aur only)
+
+---
+CONFIGURATION
+---
+Paths (user overrides global):
+  Global : /etc/alps/config
+  User   : ~/.config/alps/config
+
+Keys (INI-style):
+  # Colors
+  color_primary = "\e[36m"    color_success = "\e[32m"
+  color_warning = "\e[33m"    color_error   = "\e[31m"
+  color_info    = "\e[34m"    color_dim     = "\e[2m"
+  color_reset   = "\e[0m"     color_bold    = "\e[1m"
+
+  # Symbols
+  sym_ok = "✓"   sym_err = "✗"   sym_warn = "⚠"   sym_info = "◆"
+  sym_arrow = "→"   sym_bullet = "•"
+
+  # Header
+  show_header = true
+  title_style = "default"   # or "custom"
+  title_line1/2/3 (custom only)
+
+  # Aliases
+  alias_i = "install"
+  alias_-S = "install"
+  alias_-R = "remove"
+
+TTY fallback: ✓→OK, ✗→!!, ⚠→!!, ◆→INFO, ↑→->, ⟳→>>
+
+---
+ENVIRONMENT DETECTION
+---
+isTermux()  : TERMUX_VERSION != "" OR PREFIX == "/data/data/com.termux/files/usr"
+isWSL()     : WSL_DISTRO_NAME != "" OR /proc/version contains "microsoft"/"wsl"
+isMacOS()   : runtime.GOOS == "darwin"
+
+---
+ALPS-MORE — PATHS
+---
+Standard Linux : /var/cache/alps/more/, /var/lib/alps/
+Termux         : $PREFIX/var/cache/alps/more/, $PREFIX/var/lib/alps/
+macOS          : ~/Library/Caches/alps/more/, ~/Library/Application Support/alps/
+
+Files:
+  main.txt        — package list (from GitHub/Codeberg)
+  last_sync       — RFC3339 timestamp
+  installed.json  — installed packages + owned items
+
+Cache expiry: 90 days. Mirrors raced simultaneously; fastest wins.
+
+---
+ALPS-MORE — ENTRY FORMAT
+---
+Fields:
+  [name]           Package name (required)
+  desc             One-line description
+  author           Maintainer
+  version          For upgrade comparison (semantic)
+  arch             x86_64, aarch64, armv7l, i686 (CSV, required)
+  os               linux, debian, ubuntu, arch, fedora, alpine, termux, wsl, macos, darwin (CSV, required)
+  deps             Required binaries (validated via exec.LookPath)
+  servers          Mirror URLs for macros
+  safety           strict (default) or free
+  cmd_begin/end    Install commands (required)
+  upgrade_begin/end Upgrade commands (fallback: cmd_begin)
+  remove_begin/end Removal commands (required in free mode, optional in strict)
+  purge_begin/end  Config/data cleanup (runs after remove on purge)
+
+Minimal entry:
+  [mypkg]
+  arch = x86_64, aarch64
+  os = linux
+  cmd_begin
+    echo "install"
+  cmd_end
+  remove_begin
+    echo "cleanup"
+  remove_end
+
+---
+ALPS-MORE — PLACEHOLDERS
+---
+{ARCH}     : x86_64, aarch64, armv7l, i686
+{OS}       : linux, darwin
+{DISTRO}   : ubuntu, debian, arch, fedora, alpine, termux
+{VERSION}  : Package version from entry
+{PKG_DIR}  : ~/.cache/alps/more/<package>/
+{SERVER}   : Resolved mirror base URL
+{PKGNAME}  : Package name
+{DISVER}   : Distro version (e.g., 22.04)
+
+---
+ALPS-MORE — MACROS
+---
+Build phase (run with fakeroot in strict mode):
+  {DOWNLOAD} URL [FILE]   : Download to build dir (Go HTTP client)
+  {BASH_RUN} /path/script : Download (if URL) + execute via bash
+  {SH} PATH              : Execute script with bash/sh
+  {EXTRACT} ARCHIVE      : Extract .tar.gz, .tar.xz, .tar.bz2, .zip
+
+Installation phase (sudo on Linux, real paths):
+  {INSTALL_BIN} SOURCE [DEST] : Install to /usr/bin/ or DEST (755)
+  {INSTALL_LIB} SOURCE [DEST] : Install to /usr/lib/ or DEST (644)
+  {INSTALL_CONF} SOURCE [DEST]: Install to /etc/ or DEST (644)
+  {INSTALL_MAN} SOURCE [DEST] : Install to /usr/share/man/man1/, gzipped
+  {INSTALL_SERVICE} SRC [DEST]: Install to /etc/systemd/system/
+  {INSTALL_DIR} DIRECTORY     : Create directory (755)
+  {SYMLINK} TARGET LINK_NAME : Create symbolic link
+  {ENABLE_SERVICE} SERVICE   : systemctl enable
+  {DISABLE_SERVICE} SERVICE  : systemctl disable
+  {START_SERVICE} SERVICE   : systemctl start
+  {STOP_SERVICE} SERVICE    : systemctl stop
+  {RESTART_SERVICE} SERVICE : systemctl restart
+  {CREATE_USER} USERNAME    : useradd -r -s /bin/false
+  {REMOVE_USER} USERNAME    : userdel
+
+Notes:
+  - Service/user macros are no-ops on Termux/macOS
+  - {CURL_RUN} deprecated → use {BASH_RUN}
+
+---
+ALPS-MORE — SAFETY MODES
+---
+Strict (default):
+  - Uses fakeroot during build (file operations safe)
+  - Auto-generates remove commands from INSTALL macros
+  - Validates for dangerous patterns
+  - Recommended for most packages
+
+Free:
+  - No fakeroot, full control
+  - Manual remove_begin/end required
+  - No command validation
+
+---
+ALPS-MORE — OWNED ITEMS TRACKING
+---
+Structured macros ({INSTALL_BIN}, etc.) auto-track installed files.
+Stored in installed.json:
+  {
+    "myapp": {
+      "version": "2.0.0",
+      "owned_items": [
+        {"path": "/usr/bin/myapp", "type": "file"},
+        {"path": "/etc/myapp/conf", "type": "file"},
+        {"path": "myapp.service", "type": "service"},
+        {"path": "myappuser", "type": "user"}
+      ],
+      "safety": "strict"
+    }
+  }
+
+Removal:
+  - remove: stops services, removes owned items, runs manual remove lines
+  - purge: removes owned items, manual lines, then config/data cleanup
+
+---
+ALPS-MORE — VALIDATION
+---
+Before install:
+  1. arch matches system (GOARCH normalized)
+  2. os matches distro (ID/ID_LIKE from os-release, or isTermux/isWSL/isMacOS)
+  3. deps resolvable via exec.LookPath
+  4. cmd_begin/end defined
+
+---
+PROJECT STRUCTURE
+---
+alps/
+├── main.go               Entry point, CLI handlers, backend dispatch
+├── config/config.go      Config loading, TTY detection
+├── ui/ui.go              Output formatting, Confirm(), PrintHelp()
+├── aur/aur.go            AUR: dep resolution, makepkg, yay fallback
+├── snap/snap.go          Snap subcommands
+├── flatpak/flatpak.go    Flatpak subcommands
+├── more/more.go          Entry parsing, install/remove/upgrade/purge
+├── more/fetch.go         Cache management, mirror resolution
+├── more/state.go         installed.json operations
+├── priv/priv.go          Privilege escalation (root > sudo > su)
+├── completion/completion.go Shell completion generation
+├── Makefile, go.mod, LICENSE, README.md
+
+---
+DEV NOTES
+---
+- pacman -Sy/-Su alone = partial upgrade = dangerous, warn
+- /tmp is RAM on Arch → use ~/.cache/alps/aur/ for AUR builds
+- priv.Command(): root > sudo > su > error
+- LANG=C only for pacman -Sp (availability check)
+- snap blocked: /etc/apt/preferences.d/nosnap.pref
+- cache expires 90 days
+- installed.json corrupt → backup to .bak, reset to empty
+- MarkInstalled only after runLines() succeeds
+- isTTY(): TERM == "linux" || "dumb" || ""
+- Completion path embedded at generation time
+- grep uses 'grep "^\[" | tr -d "[]"' — POSIX-portable
+- DefaultSubCmdAliases checked only in resolveSubCmd Tier 3
+
+---
+LINKS
+---
+GitHub      : https://github.com/adrianpriza-ai/alps
+Releases    : https://github.com/adrianpriza-ai/alps/releases
+Website     : https://alps-project.pages.dev
+AUR         : https://aur.archlinux.org/packages/alps-pm
+alps-more   : https://github.com/adrianpriza-ai/alps-more
+Contributing: https://github.com/adrianpriza-ai/alps/blob/main/CONTRIBUTING.md

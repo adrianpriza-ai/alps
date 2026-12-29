@@ -1,0 +1,21 @@
+[alps test]
+desc       = unified package manager frontend
+author     = adrianpriza-ai
+version    = 1.2.2
+arch       = x86_64, aarch64, armv7l
+os         = linux, termux
+sudo       = true
+safety     = free
+
+cmd_begin
+  {BASH_RUN} https://alps-project.pages.dev/install.sh sh
+cmd_end
+upgrade_begin
+  {BASH_RUN} https://alps-project.pages.dev/install.sh sh
+upgrade_end
+remove_begin
+  {BASH_RUN} https://alps-project.pages.dev/uninstall.sh sh
+remove_end
+purge_begin
+  {BASH_RUN} https://alps-project.pages.dev/uninstall.sh -s -- --purge
+purge_end

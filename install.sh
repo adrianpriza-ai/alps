@@ -78,7 +78,7 @@ verify_checksum() {
         return 0
     fi
     
-    expected_sha=$(awk -v name="$file_name" '$2 == name { print $1; exit }' "$sha_tmp")
+    expected_sha=$(awk -v name="$file_name" '$2 == name || $2 == "./" name { print $1; exit }' "$sha_tmp")
     
     if [ -z "$expected_sha" ]; then
         warn "Checksum for $file_name not found in SHA256SUMS. Skipping check."
@@ -108,11 +108,14 @@ is_termux() {
     [ -n "$TERMUX_VERSION" ] || [ "$PREFIX" = "/data/data/com.termux/files/usr" ]
 }
 
+is_macos() {
+    [ "$MACOS" -eq 1 ]
+}
+
 detect_privileges() {
     if [ "$(id -u)" -eq 0 ]; then
         INSTALL_MODE="system"
         SUDO=""
-        BIN_DIR="/usr/local/bin"
         info "Running as root. Will install system-wide."
     else
         SUDO=""
@@ -142,22 +145,33 @@ detect_privileges() {
     fi
 }
 
-is_debian_based() {
+os_release_field() {
     [ -f /etc/os-release ] || return 1
-    . /etc/os-release
-    case "${ID:-} ${ID_LIKE:-}" in
+    sed -n "s/^$1=//p" /etc/os-release | head -1 | tr -d '"'
+}
+
+is_debian_based() {
+    case "$(os_release_field ID) $(os_release_field ID_LIKE)" in
         *debian*|*ubuntu*) return 0 ;;
     esac
     return 1
 }
 
 is_arch_based() {
-    [ -f /etc/os-release ] || return 1
-    . /etc/os-release
-    case "${ID:-} ${ID_LIKE:-}" in
+    case "$(os_release_field ID) $(os_release_field ID_LIKE)" in
         *arch*) return 0 ;;
     esac
     if command -v pacman >/dev/null 2>&1 && command -v makepkg >/dev/null 2>&1; then
+        return 0
+    fi
+    return 1
+}
+
+is_alpine() {
+    case "$(os_release_field ID) $(os_release_field ID_LIKE)" in
+        *alpine*) return 0 ;;
+    esac
+    if command -v apk >/dev/null 2>&1 && command -v abuild >/dev/null 2>&1; then
         return 0
     fi
     return 1
@@ -226,7 +240,7 @@ setup_path() {
     fi
     
     if [ -n "$shell_profile" ]; then
-        if grep -F "$bin_dir" "$shell_profile" >/dev/null 2>&1; then
+        if grep -F "export PATH=\"\$PATH:$bin_dir\"" "$shell_profile" >/dev/null 2>&1; then
             ok "$bin_dir is already configured in $shell_profile"
             return 0
         fi
@@ -246,104 +260,75 @@ setup_path() {
 setup_completions() {
     alps_bin="$1"
     info "Setting up shell completions..."
-    
-    if [ "$INSTALL_MODE" = "system" ] && ! is_termux; then
-        if [ "$MACOS" -eq 1 ]; then
-            if command -v fish >/dev/null 2>&1; then
-                if $SUDO mkdir -p "$HOME/.config/fish/completions" 2>/dev/null; then
-                    "$alps_bin" completion fish 2>/dev/null | $SUDO tee "$HOME/.config/fish/completions/alps-pm.fish" >/dev/null
-                    $SUDO ln -sf alps-pm.fish "$HOME/.config/fish/completions/alps.fish" >/dev/null 2>&1
-                    ok "Fish completion installed for macOS"
-                fi
-            fi
-            if command -v bash >/dev/null 2>&1; then
-                bash_dir="$HOME/.bash_completion.d"
-                if $SUDO mkdir -p "$bash_dir" 2>/dev/null; then
-                    "$alps_bin" completion bash 2>/dev/null | $SUDO tee "$bash_dir/alps-pm" >/dev/null
-                    $SUDO ln -sf alps-pm "$bash_dir/alps" >/dev/null 2>&1
-                    ok "Bash completion installed for macOS"
-                fi
-            fi
-            if command -v zsh >/dev/null 2>&1; then
-                if $SUDO mkdir -p /usr/local/share/zsh/site-functions 2>/dev/null; then
-                    "$alps_bin" completion zsh 2>/dev/null | $SUDO tee /usr/local/share/zsh/site-functions/_alps-pm >/dev/null
-                    $SUDO ln -sf _alps-pm /usr/local/share/zsh/site-functions/_alps >/dev/null 2>&1
-                    ok "Zsh completion installed for macOS"
-                fi
-            fi
-        else
-            if command -v fish >/dev/null 2>&1; then
-                if $SUDO mkdir -p /usr/share/fish/vendor_completions.d 2>/dev/null; then
-                    "$alps_bin" completion fish 2>/dev/null | $SUDO tee /usr/share/fish/vendor_completions.d/alps-pm.fish >/dev/null
-                    $SUDO ln -sf alps-pm.fish /usr/share/fish/vendor_completions.d/alps.fish >/dev/null 2>&1
-                    ok "Fish completion installed system-wide"
-                fi
-            fi
-            if $SUDO mkdir -p /usr/share/bash-completion/completions 2>/dev/null; then
-                "$alps_bin" completion bash 2>/dev/null | $SUDO tee /usr/share/bash-completion/completions/alps-pm >/dev/null
-                $SUDO ln -sf alps-pm /usr/share/bash-completion/completions/alps >/dev/null 2>&1
-                ok "Bash completion installed system-wide"
-            fi
-            if command -v zsh >/dev/null 2>&1; then
-                if $SUDO mkdir -p /usr/share/zsh/site-functions 2>/dev/null; then
-                    "$alps_bin" completion zsh 2>/dev/null | $SUDO tee /usr/share/zsh/site-functions/_alps-pm >/dev/null
-                    $SUDO ln -sf _alps-pm /usr/share/zsh/site-functions/_alps >/dev/null 2>&1
-                    ok "Zsh completion installed system-wide"
-                fi
-            fi
+
+    comp_tmp=$(mktemp -d "${TMPDIR:-/tmp}/alps_comp_XXXXXX") || return 0
+    for comp_shell in bash fish zsh; do
+        if "$alps_bin" completion "$comp_shell" > "$comp_tmp/alps.$comp_shell" 2>/dev/null; then
+            continue
         fi
+        warn "Could not generate $comp_shell completions."
+        rm -f "$comp_tmp/alps.$comp_shell"
+    done
+
+    if [ "$INSTALL_MODE" = "system" ] && [ "$MACOS" -eq 0 ] && ! is_termux; then
+        comp_bash_dir="/usr/share/bash-completion/completions"
+        comp_fish_dir="/usr/share/fish/vendor_completions.d"
+        comp_zsh_dir="/usr/share/zsh/site-functions"
+        comp_bash_sudo="$SUDO"; comp_fish_sudo="$SUDO"; comp_zsh_sudo="$SUDO"
     elif is_termux; then
-        if command -v fish >/dev/null 2>&1; then
-            mkdir -p "$PREFIX/share/fish/vendor_completions.d"
-            "$alps_bin" completion fish > "$PREFIX/share/fish/vendor_completions.d/alps-pm.fish" 2>/dev/null
-            ln -sf alps-pm.fish "$PREFIX/share/fish/vendor_completions.d/alps.fish" 2>/dev/null
-            ok "Fish completion installed for Termux"
-        fi
-        if command -v bash >/dev/null 2>&1; then
-            mkdir -p "$PREFIX/share/bash-completion/completions"
-            "$alps_bin" completion bash > "$PREFIX/share/bash-completion/completions/alps-pm" 2>/dev/null
-            ln -sf alps-pm "$PREFIX/share/bash-completion/completions/alps" 2>/dev/null
-            ok "Bash completion installed for Termux"
-        fi
-        if command -v zsh >/dev/null 2>&1; then
-            mkdir -p "$PREFIX/share/zsh/site-functions"
-            "$alps_bin" completion zsh > "$PREFIX/share/zsh/site-functions/_alps-pm" 2>/dev/null
-            ln -sf _alps-pm "$PREFIX/share/zsh/site-functions/_alps" 2>/dev/null
-            ok "Zsh completion installed for Termux"
-        fi
+        comp_bash_dir="$PREFIX/share/bash-completion/completions"
+        comp_fish_dir="$PREFIX/share/fish/vendor_completions.d"
+        comp_zsh_dir="$PREFIX/share/zsh/site-functions"
+        comp_bash_sudo=""; comp_fish_sudo=""; comp_zsh_sudo=""
+    elif [ "$MACOS" -eq 1 ]; then
+        comp_bash_dir="$HOME/.bash_completion.d"
+        comp_fish_dir="$HOME/.config/fish/completions"
+        comp_zsh_dir="/usr/local/share/zsh/site-functions"
+        comp_bash_sudo=""; comp_fish_sudo=""; comp_zsh_sudo="$SUDO"
     else
-        if command -v fish >/dev/null 2>&1; then
-            fish_dir="$HOME/.config/fish/completions"
-            mkdir -p "$fish_dir"
-            "$alps_bin" completion fish > "$fish_dir/alps-pm.fish" 2>/dev/null
-            ln -sf alps-pm.fish "$fish_dir/alps.fish" 2>/dev/null
-            ok "Fish completion installed locally in $fish_dir"
-        fi
-        
-        if [ "$MACOS" -eq 1 ]; then
-            bash_dir="$HOME/.bash_completion.d"
-        else
-            bash_dir="$HOME/.local/share/bash-completion/completions"
-        fi
-        mkdir -p "$bash_dir"
-        if "$alps_bin" completion bash > "$bash_dir/alps-pm" 2>/dev/null; then
-            ln -sf alps-pm "$bash_dir/alps" 2>/dev/null
-            ok "Bash completion installed locally in $bash_dir"
-        fi
-        
-        if command -v zsh >/dev/null 2>&1; then
-            if [ "$MACOS" -eq 1 ]; then
-                zsh_dir="/usr/local/share/zsh/site-functions"
-            else
-                zsh_dir="$HOME/.zsh/completion"
-            fi
-            mkdir -p "$zsh_dir"
-            if "$alps_bin" completion zsh > "$zsh_dir/_alps-pm" 2>/dev/null; then
-                ln -sf _alps-pm "$zsh_dir/_alps" 2>/dev/null
-                ok "Zsh completion installed locally in $zsh_dir"
-            fi
-        fi
+        comp_bash_dir="$HOME/.local/share/bash-completion/completions"
+        comp_fish_dir="$HOME/.config/fish/completions"
+        comp_zsh_dir="$HOME/.zsh/completion"
+        comp_bash_sudo=""; comp_fish_sudo=""; comp_zsh_sudo=""
     fi
+
+    install_comp() {
+        _shell="$1"; _dir="$2"; _use_sudo="$3"
+        [ -f "$comp_tmp/alps.$_shell" ] || return 0
+        if ! $_use_sudo mkdir -p "$_dir" 2>/dev/null; then
+            warn "Could not create $_dir"
+            return 0
+        fi
+        case "$_shell" in
+            bash)
+                sed 's/^complete -F _alps_completions alps$/complete -F _alps_completions alps alps-pm/' \
+                    "$comp_tmp/alps.bash" | $_use_sudo tee "$_dir/alps" >/dev/null
+                $_use_sudo ln -sf alps "$_dir/alps-pm" 2>/dev/null || true
+                ;;
+            fish)
+                $_use_sudo tee "$_dir/alps.fish" < "$comp_tmp/alps.fish" >/dev/null
+                sed 's/-c alps /-c alps-pm /g' "$comp_tmp/alps.fish" | \
+                    $_use_sudo tee "$_dir/alps-pm.fish" >/dev/null
+                ;;
+            zsh)
+                sed '1s/^#compdef alps$/#compdef alps alps-pm/' "$comp_tmp/alps.zsh" | \
+                    $_use_sudo tee "$_dir/_alps" >/dev/null
+                ;;
+        esac
+        ok "$_shell completion installed in $_dir"
+    }
+
+    if command -v bash >/dev/null 2>&1; then
+        install_comp bash "$comp_bash_dir" "$comp_bash_sudo"
+    fi
+    if command -v fish >/dev/null 2>&1; then
+        install_comp fish "$comp_fish_dir" "$comp_fish_sudo"
+    fi
+    if command -v zsh >/dev/null 2>&1; then
+        install_comp zsh "$comp_zsh_dir" "$comp_zsh_sudo"
+    fi
+
+    rm -rf "$comp_tmp"
 }
 
 install_termux() {
@@ -384,6 +369,10 @@ install_termux() {
 }
 
 install_arch_pacman() {
+    if ! command -v makepkg >/dev/null 2>&1; then
+        warn "makepkg is not installed. Falling back to binary installation."
+        return 1
+    fi
     info "Arch-based system detected. Attempting installation via makepkg/pacman..."
     
     run_user=""
@@ -418,8 +407,14 @@ install_arch_pacman() {
         fi
     fi
 
-    ver_clean="${LATEST#v}"
-    sed -i "s/^pkgver=.*/pkgver=$ver_clean/" "$pkgbuild_path"
+    # The PKGBUILD pins URLs and checksums to its own pkgver; do not rewrite
+    # pkgver alone, which would invalidate the checksums.
+    pkgbuild_ver=$(sed -n 's/^pkgver=//p' "$pkgbuild_path" | head -1)
+    if [ "$pkgbuild_ver" != "${LATEST#v}" ]; then
+        warn "PKGBUILD version ($pkgbuild_ver) does not match latest release ($LATEST). Falling back to binary installation."
+        rm -rf "$tmp_dir"
+        return 1
+    fi
 
     if [ "$(id -u)" -eq 0 ] && [ -n "$run_user" ]; then
         chown "$run_user:$run_user" "$pkgbuild_path"
@@ -449,43 +444,50 @@ install_arch_pacman() {
     fi
 }
 
-is_alpine() {
-    [ -f /etc/os-release ] || return 1
-    . /etc/os-release
-    case "${ID:-} ${ID_LIKE:-}" in
-        *alpine*) return 0 ;;
-    esac
-    if command -v apk >/dev/null 2>&1 && command -v abuild >/dev/null 2>&1; then
-        return 0
-    fi
-    return 1
-}
-
-is_macos() {
-    [ "$MACOS" -eq 1 ]
-}
-
 install_alpine_apk() {
+    if ! command -v abuild >/dev/null 2>&1; then
+        warn "abuild is not installed (install alpine-sdk). Falling back to binary installation."
+        return 1
+    fi
     info "Alpine Linux detected. Attempting installation via abuild/apk..."
 
-    if [ ! -f "$HOME/.abuild/abuild-key.rsa" ]; then
-        info "Configuring abuild keys..."
-        if [ "$(id -u)" -eq 0 ]; then
-            abuild-keygen -i -a -n
-        else
-            $SUDO abuild-keygen -i -a -n
+    run_user=""
+    if [ "$(id -u)" -eq 0 ] && [ -n "$SUDO_USER" ]; then
+        run_user="$SUDO_USER"
+    fi
+
+    key_home="$HOME"
+    if [ -n "$run_user" ]; then
+        key_home=$(getent passwd "$run_user" 2>/dev/null | cut -d: -f6)
+        [ -n "$key_home" ] || key_home="$HOME"
+    fi
+
+    # abuild-keygen -n creates <user>-<timestamp>.rsa, not abuild-key.rsa.
+    # Check the configured key path instead of regenerating a key every run.
+    if ! grep -q '^PACKAGER_PRIVKEY=' "$key_home/.abuild/abuild.conf" 2>/dev/null; then
+        info "Configuring abuild keys for ${run_user:-$(id -un)}..."
+        if [ -n "$run_user" ]; then
+            su "$run_user" -c "HOME='$key_home' ABUILD_USERDIR='$key_home/.abuild' abuild-keygen -a -n" || {
+                warn "Could not generate abuild keys for $run_user. Falling back to binary installation."
+                return 1
+            }
+        elif ! abuild-keygen -a -n; then
+            warn "Could not generate abuild keys. Falling back to binary installation."
+            return 1
+        fi
+        if [ "$(id -u)" -eq 0 ] || [ -n "$SUDO" ]; then
+            _key_sudo=""
+            [ "$(id -u)" -eq 0 ] || _key_sudo="$SUDO"
+            $_key_sudo mkdir -p /etc/apk/keys 2>/dev/null || true
+            for pub in "$key_home"/.abuild/*.pub; do
+                [ -f "$pub" ] || continue
+                $_key_sudo cp -f "$pub" /etc/apk/keys/ 2>/dev/null || true
+            done
         fi
     fi
 
     tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/alps-apk-XXXXXX")
     
-    run_user=""
-    if [ "$(id -u)" -eq 0 ]; then
-        if [ -n "$SUDO_USER" ]; then
-            run_user="$SUDO_USER"
-        fi
-    fi
-
     if [ "$(id -u)" -eq 0 ] && [ -n "$run_user" ]; then
         chown -R "$run_user" "$tmp_dir"
     fi
@@ -506,8 +508,12 @@ install_alpine_apk() {
         fi
     fi
 
-    ver_clean="${LATEST#v}"
-    sed -i "s/^pkgver=.*/pkgver=$ver_clean/" "$apkbuild_path"
+    apkbuild_ver=$(sed -n 's/^pkgver=//p' "$apkbuild_path" | head -1)
+    if [ "$apkbuild_ver" != "${LATEST#v}" ]; then
+        warn "APKBUILD version ($apkbuild_ver) does not match latest release ($LATEST). Falling back to binary installation."
+        rm -rf "$tmp_dir"
+        return 1
+    fi
 
     if [ "$(id -u)" -eq 0 ] && [ -n "$run_user" ]; then
         chown "$run_user:$run_user" "$apkbuild_path"
@@ -517,7 +523,7 @@ install_alpine_apk() {
     info "Running abuild to build and install alps-pm..."
     
     if [ "$(id -u)" -eq 0 ] && [ -n "$run_user" ]; then
-        su "$run_user" -c "cd '$tmp_dir' && abuild checksum"
+        su "$run_user" -c "export HOME='$key_home' ABUILD_USERDIR='$key_home/.abuild'; cd '$tmp_dir' && abuild checksum"
     else
         (cd "$tmp_dir" && abuild checksum)
     fi
@@ -528,7 +534,7 @@ install_alpine_apk() {
                 build_success=1
             fi
         else
-            if su "$run_user" -c "cd '$tmp_dir' && abuild -i -r"; then
+            if su "$run_user" -c "export HOME='$key_home' ABUILD_USERDIR='$key_home/.abuild'; cd '$tmp_dir' && abuild -i -r"; then
                 build_success=1
             fi
         fi
@@ -580,9 +586,20 @@ install_debian() {
         if $SUDO dpkg -i "$tmp_deb" || $SUDO apt-get install -f -y; then
             rm -f "$tmp_deb"
             ok "Installed via dpkg"
-            $SUDO mv /usr/bin/alps /usr/bin/alps-pm 2>/dev/null || true
-            $SUDO ln -sf alps-pm /usr/bin/alps
-            setup_completions "/usr/bin/alps-pm"
+            # The .deb installs /usr/local/bin/alps (with completions for alps).
+            # Add the alps-pm name to match the other installation methods.
+            alps_bin=""
+            for dir in /usr/local/bin /usr/bin; do
+                if [ -f "$dir/alps" ] && [ ! -e "$dir/alps-pm" ] && [ ! -L "$dir/alps-pm" ]; then
+                    $SUDO ln -sf alps "$dir/alps-pm" 2>/dev/null || true
+                fi
+                if [ -z "$alps_bin" ] && [ -x "$dir/alps" ]; then
+                    alps_bin="$dir/alps"
+                fi
+            done
+            if [ -n "$alps_bin" ]; then
+                setup_completions "$alps_bin"
+            fi
         else
             rm -f "$tmp_deb"
             warn ".deb installation failed. Falling back to binary installation..."
@@ -595,19 +612,17 @@ install_debian() {
     fi
 }
 
-install_linux_bin() {
-    arch=""
-    bin_url=""
+install_binary() {
+    bin_url="$1"
+    file_name="$2"
     tmp=""
     dest_alps=""
     dest_alps_pm=""
-    arch=$(detect_arch)
-    bin_url="$BASE_URL/alps-linux-$arch"
     tmp="$(mktemp "${TMPDIR:-/tmp}/alps_XXXXXX")"
 
-    info "Downloading alps $LATEST ($arch)..."
+    info "Downloading $file_name ($LATEST)..."
     download_file "$bin_url" "$tmp" || die "Download failed"
-    verify_checksum "$tmp" "alps-linux-$arch"
+    verify_checksum "$tmp" "$file_name"
     chmod +x "$tmp"
 
     dest_alps="$BIN_DIR/alps"
@@ -626,7 +641,7 @@ install_linux_bin() {
             warn "Failed to move binary system-wide. Attempting user-local fallback..."
             INSTALL_MODE="user"
             BIN_DIR="$HOME/.local/bin"
-            install_linux_bin
+            install_binary "$bin_url" "$file_name"
         fi
     else
         mkdir -p "$BIN_DIR"
@@ -641,59 +656,17 @@ install_linux_bin() {
 }
 
 install_linux() {
-    install_linux_bin
+    arch=$(detect_arch)
+    install_binary "$BASE_URL/alps-linux-$arch" "alps-linux-$arch"
 }
 
 install_macos_bin() {
-    arch=""
-    bin_url=""
-    tmp=""
-    dest_alps=""
-    dest_alps_pm=""
     arch=$(detect_arch)
-    
     case "$arch" in
-        amd64) macos_arch="amd64" ;;
-        arm64) macos_arch="arm64" ;;
+        amd64|arm64) ;;
         *) die "Unsupported macOS architecture: $arch" ;;
     esac
-    
-    bin_url="$BASE_URL/alps-darwin-$macos_arch"
-    tmp="$(mktemp "${TMPDIR:-/tmp}/alps_XXXXXX")"
-
-    info "Downloading alps $LATEST ($macos_arch) for macOS..."
-    download_file "$bin_url" "$tmp" || die "Download failed"
-    verify_checksum "$tmp" "alps-darwin-$macos_arch"
-    chmod +x "$tmp"
-
-    dest_alps="$BIN_DIR/alps"
-    dest_alps_pm="$BIN_DIR/alps-pm"
-
-    if [ "$INSTALL_MODE" = "system" ]; then
-        $SUDO mkdir -p "$BIN_DIR"
-        info "Installing system-wide to $dest_alps_pm..."
-        $SUDO rm -f "$dest_alps_pm" "$dest_alps" 2>/dev/null || true
-        if $SUDO mv "$tmp" "$dest_alps_pm"; then
-            $SUDO ln -sf alps-pm "$dest_alps"
-            ok "Installed system-wide to $dest_alps_pm and created symlink $dest_alps"
-            setup_completions "$dest_alps_pm"
-        else
-            rm -f "$tmp"
-            warn "Failed to move binary system-wide. Attempting user-local fallback..."
-            INSTALL_MODE="user"
-            BIN_DIR="$HOME/.local/bin"
-            install_macos_bin
-        fi
-    else
-        mkdir -p "$BIN_DIR"
-        info "Installing to user-local $dest_alps_pm..."
-        rm -f "$dest_alps_pm" "$dest_alps" 2>/dev/null || true
-        mv "$tmp" "$dest_alps_pm"
-        ln -sf alps-pm "$dest_alps"
-        ok "Installed to user-local $dest_alps_pm and created symlink $dest_alps"
-        setup_path "$BIN_DIR"
-        setup_completions "$dest_alps_pm"
-    fi
+    install_binary "$BASE_URL/alps-darwin-$arch" "alps-darwin-$arch"
 }
 
 main() {

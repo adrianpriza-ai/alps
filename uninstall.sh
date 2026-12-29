@@ -4,9 +4,6 @@
 
 set -e
 
-REPO="adrianpriza-ai/alps"
-SITE_URL="https://alps-project.pages.dev"
-
 is_utf8() {
     case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
         *UTF-8*|*utf-8*|*UTF8*|*utf8*) return 0 ;;
@@ -33,28 +30,7 @@ ok()    { printf "  ${GREEN}${SYM_OK}${RST}  %s\n" "$1"; }
 warn()  { printf "  ${YELLOW}${SYM_WARN}${RST}  %s\n" "$1"; }
 die()   { printf "  ${RED}${SYM_ERR}${RST}  %s\n" "$1" >&2; exit 1; }
 
-http_get() {
-    _http_get_url="$1"
-    if command -v curl >/dev/null 2>&1; then
-        curl -fsSL "$_http_get_url"
-    elif command -v wget >/dev/null 2>&1; then
-        wget -qO- "$_http_get_url"
-    else
-        die "Neither curl nor wget is installed."
-    fi
-}
-
-download_file() {
-    _download_url="$1"
-    _download_dest="$2"
-    if command -v curl >/dev/null 2>&1; then
-        curl -fsSL "$_download_url" -o "$_download_dest"
-    elif command -v wget >/dev/null 2>&1; then
-        wget -qO "$_download_dest" "$_download_url"
-    else
-        die "Neither curl nor wget is installed."
-    fi
-}
+FAILED=0
 
 is_termux() {
     [ -n "$TERMUX_VERSION" ] || [ "$PREFIX" = "/data/data/com.termux/files/usr" ]
@@ -95,19 +71,20 @@ detect_privileges() {
     fi
 }
 
-is_debian_based() {
+os_release_field() {
     [ -f /etc/os-release ] || return 1
-    . /etc/os-release
-    case "${ID:-} ${ID_LIKE:-}" in
+    sed -n "s/^$1=//p" /etc/os-release | head -1 | tr -d '"'
+}
+
+is_debian_based() {
+    case "$(os_release_field ID) $(os_release_field ID_LIKE)" in
         *debian*|*ubuntu*) return 0 ;;
     esac
     return 1
 }
 
 is_arch_based() {
-    [ -f /etc/os-release ] || return 1
-    . /etc/os-release
-    case "${ID:-} ${ID_LIKE:-}" in
+    case "$(os_release_field ID) $(os_release_field ID_LIKE)" in
         *arch*) return 0 ;;
     esac
     if command -v pacman >/dev/null 2>&1 && command -v makepkg >/dev/null 2>&1; then
@@ -117,9 +94,7 @@ is_arch_based() {
 }
 
 is_alpine() {
-    [ -f /etc/os-release ] || return 1
-    . /etc/os-release
-    case "${ID:-} ${ID_LIKE:-}" in
+    case "$(os_release_field ID) $(os_release_field ID_LIKE)" in
         *alpine*) return 0 ;;
     esac
     if command -v apk >/dev/null 2>&1 && command -v abuild >/dev/null 2>&1; then
@@ -151,10 +126,12 @@ remove_file() {
         elif [ -n "$SUDO" ]; then
             if ! $SUDO rm -f "$file"; then
                 warn "Could not remove $file"
+                FAILED=$((FAILED + 1))
                 return 1
             fi
         else
             warn "Skipping $file; permission denied and sudo is unavailable."
+            FAILED=$((FAILED + 1))
             return 1
         fi
         ok "Removed $file"
@@ -171,10 +148,12 @@ remove_dir() {
         elif [ -n "$SUDO" ]; then
             if ! $SUDO rm -rf "$dir"; then
                 warn "Could not purge $dir"
+                FAILED=$((FAILED + 1))
                 return 1
             fi
         else
             warn "Skipping $dir; permission denied and sudo is unavailable."
+            FAILED=$((FAILED + 1))
             return 1
         fi
         ok "Purged directory $dir"
@@ -193,59 +172,66 @@ remove_symlink() {
 }
 
 cleanup_path() {
-    local bin_dir="$1"
-    bin_dir="${bin_dir%/}"
+    _bin_dir="$1"
+    _bin_dir="${_bin_dir%/}"
 
     case ":$PATH:" in
-        *:"$bin_dir":*)
-            shell_profile=""
-            shell_name=$(basename "${SHELL:-bash}")
+        *:"$_bin_dir":*) ;;
+        *) return 0 ;;
+    esac
 
-            case "$shell_name" in
-                bash)
-                    if [ -f "$HOME/.bashrc" ]; then
-                        shell_profile="$HOME/.bashrc"
-                    elif [ -f "$HOME/.bash_profile" ]; then
-                        shell_profile="$HOME/.bash_profile"
-                    fi
-                    ;;
-                zsh)
-                    if [ -f "$HOME/.zshrc" ]; then
-                        shell_profile="$HOME/.zshrc"
-                    fi
-                    ;;
-                fish)
-                    if [ -d "$HOME/.config/fish" ]; then
-                        shell_profile="$HOME/.config/fish/config.fish"
-                    fi
-                    ;;
-            esac
+    shell_profile=""
+    shell_name=$(basename "${SHELL:-bash}")
 
-            if [ -z "$shell_profile" ]; then
-                if [ -f "$HOME/.profile" ]; then
-                    shell_profile="$HOME/.profile"
-                fi
+    case "$shell_name" in
+        bash)
+            if [ -f "$HOME/.bashrc" ]; then
+                shell_profile="$HOME/.bashrc"
+            elif [ -f "$HOME/.bash_profile" ]; then
+                shell_profile="$HOME/.bash_profile"
             fi
-
-            if [ -n "$shell_profile" ]; then
-                if [ "$shell_name" = "fish" ]; then
-                    if grep -F "fish_add_path $bin_dir" "$shell_profile" >/dev/null 2>&1; then
-                        info "Removing fish_add_path entry from $shell_profile..."
-                        sed -i "/fish_add_path $bin_dir/d; /^# Added by ALPS installer$/d" "$shell_profile"
-                        ok "Cleaned up fish_add_path from $shell_profile"
-                    fi
-                else
-                    if grep -F "$bin_dir" "$shell_profile" >/dev/null 2>&1; then
-                        info "Removing PATH entry from $shell_profile..."
-                        sed -i "/export PATH.*$bin_dir/d; /^# Added by ALPS installer$/d" "$shell_profile"
-                        ok "Cleaned up PATH from $shell_profile"
-                    fi
-                fi
-            else
-                warn "Could not find shell profile to clean up PATH from. You may need to manually remove $bin_dir from your PATH."
+            ;;
+        zsh)
+            if [ -f "$HOME/.zshrc" ]; then
+                shell_profile="$HOME/.zshrc"
+            fi
+            ;;
+        fish)
+            if [ -d "$HOME/.config/fish" ]; then
+                shell_profile="$HOME/.config/fish/config.fish"
             fi
             ;;
     esac
+
+    if [ -z "$shell_profile" ]; then
+        if [ -f "$HOME/.profile" ]; then
+            shell_profile="$HOME/.profile"
+        fi
+    fi
+
+    if [ -z "$shell_profile" ]; then
+        warn "Could not find shell profile to clean up PATH from. You may need to manually remove $_bin_dir from your PATH."
+        return 0
+    fi
+
+    if [ "$shell_name" = "fish" ]; then
+        _path_line="fish_add_path $_bin_dir"
+    else
+        _path_line="export PATH=\"\$PATH:$_bin_dir\""
+    fi
+
+    if grep -F -x "$_path_line" "$shell_profile" >/dev/null 2>&1; then
+        info "Removing PATH entry from $shell_profile..."
+        _profile_tmp=$(mktemp "${shell_profile}.XXXXXX")
+        if awk -v line="$_path_line" '$0 != line { print }' "$shell_profile" > "$_profile_tmp" && \
+           mv "$_profile_tmp" "$shell_profile"; then
+            ok "Cleaned up PATH from $shell_profile"
+        else
+            rm -f "$_profile_tmp"
+            warn "Could not clean up PATH from $shell_profile"
+            FAILED=$((FAILED + 1))
+        fi
+    fi
 }
 
 remove_completions_system() {
@@ -333,14 +319,9 @@ remove_package_manager() {
             info "Detected pacman installation. Removing via pacman..."
             if [ "$UNINSTALL_MODE" = "system" ] || [ -n "$SUDO" ]; then
                 if [ "$PURGE" -eq 1 ]; then
-                    if ! $SUDO pacman -Rns "$pkg_name" --noconfirm; then
-                        warn "Pacman removal with config purge failed. Trying without purge..."
-                        $SUDO pacman -Rns "$pkg_name" --noconfirm || warn "Pacman removal failed."
-                    fi
+                    $SUDO pacman -Rns "$pkg_name" --noconfirm || warn "Pacman removal with config purge failed."
                 else
-                    if ! $SUDO pacman -Rns "$pkg_name" --noconfirm; then
-                        warn "Pacman removal failed."
-                    fi
+                    $SUDO pacman -Rs "$pkg_name" --noconfirm || warn "Pacman removal failed."
                 fi
             else
                 warn "Skipping pacman removal; sudo is unavailable."
@@ -349,9 +330,7 @@ remove_package_manager() {
         apk)
             info "Detected apk installation. Removing via apk..."
             if [ "$UNINSTALL_MODE" = "system" ] || [ -n "$SUDO" ]; then
-                if ! $SUDO apk del "$pkg_name"; then
-                    warn "Apk removal failed."
-                fi
+                $SUDO apk del "$pkg_name" || warn "Apk removal failed."
             else
                 warn "Skipping apk removal; sudo is unavailable."
             fi
@@ -362,16 +341,12 @@ remove_package_manager() {
                 if [ "$PURGE" -eq 1 ]; then
                     if ! $SUDO apt-get purge -y "$pkg_name"; then
                         warn "Apt purge failed. Trying dpkg..."
-                        if ! $SUDO dpkg -P "$pkg_name"; then
-                            warn "Dpkg purge failed."
-                        fi
+                        $SUDO dpkg -P "$pkg_name" || warn "Dpkg purge failed."
                     fi
                 else
                     if ! $SUDO apt-get remove -y "$pkg_name"; then
                         warn "Apt removal failed. Trying dpkg..."
-                        if ! $SUDO dpkg -r "$pkg_name"; then
-                            warn "Dpkg removal failed."
-                        fi
+                        $SUDO dpkg -r "$pkg_name" || warn "Dpkg removal failed."
                     fi
                 fi
             else
@@ -419,12 +394,14 @@ remove_config_cache_system() {
 
     remove_dir "/etc/alps"
     remove_dir "/var/cache/alps"
+    remove_dir "/var/lib/alps"
 }
 
 remove_config_cache_user() {
     info "Purging user configurations and caches..."
 
     remove_dir "$HOME/.config/alps"
+    remove_dir "$HOME/.cache/alps"
 }
 
 remove_config_cache_termux() {
@@ -437,6 +414,7 @@ remove_config_cache_termux() {
 
     remove_dir "$PREFIX/etc/alps"
     remove_dir "$PREFIX/var/cache/alps"
+    remove_dir "$PREFIX/var/lib/alps"
 }
 
 uninstall_termux() {
@@ -454,25 +432,8 @@ uninstall_termux() {
     remove_completions_user
 }
 
-uninstall_package_manager() {
+uninstall_linux() {
     info "Checking for package manager installations..."
-
-    remove_package_manager
-
-    remove_binaries_system
-    remove_completions_system
-
-    if [ "$PURGE" -eq 1 ]; then
-        remove_config_cache_system
-        remove_config_cache_user
-    fi
-
-    remove_binaries_user
-    remove_completions_user
-}
-
-uninstall_standard() {
-    info "Performing standard uninstallation..."
 
     remove_package_manager
 
@@ -521,10 +482,6 @@ main() {
 
     printf "\n  ${BOLD}ALPS Uninstaller${RST}\n\n"
 
-    if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
-        warn "Neither curl nor wget is available. Some cleanup features may be limited."
-    fi
-
     if is_termux; then
         SUDO=""
         UNINSTALL_MODE="termux"
@@ -539,29 +496,25 @@ main() {
 
         if is_arch_based; then
             info "Environment: Arch Linux"
-            uninstall_package_manager
         elif is_alpine; then
             info "Environment: Alpine Linux"
-            uninstall_package_manager
         elif is_debian_based; then
             info "Environment: Debian/Ubuntu"
-            uninstall_package_manager
         else
             info "Environment: Linux (generic)"
-            uninstall_standard
         fi
+        uninstall_linux
     fi
 
-    info "Final cleanup..."
-    remove_symlink "/usr/local/bin/alps"
-    remove_symlink "/usr/bin/alps"
-    remove_symlink "$HOME/.local/bin/alps"
-
     printf "\n"
-    ok "Uninstall completed successfully."
+    if [ "$FAILED" -gt 0 ]; then
+        warn "Uninstall finished with $FAILED warning(s); some items may remain."
+    else
+        ok "Uninstall completed successfully."
+    fi
     printf "\n"
 }
 
-if [ "${0##*/}" = "uninstall.sh" ] || [ "$0" = "sh" ] || [ "$0" = "/bin/sh" ]; then
-    main "$@"
-fi
+case "${0##*/}" in
+    uninstall.sh|sh|bash|dash|ash|zsh|busybox) main "$@" ;;
+esac

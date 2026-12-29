@@ -1,0 +1,20 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://alps-project.pages.dev/sitemap.xml
+
+Disallow: /.git/
+Disallow: /private/
+Disallow: /api/
+
+User-agent: GPTBot
+Allow: /
+
+User-agent: ClaudeBot
+Allow: /
+
+User-agent: PerplexityBot
+Allow: /
+
+User-agent: Google-Extended
+Allow: /

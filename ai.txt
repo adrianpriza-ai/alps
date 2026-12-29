@@ -1,0 +1,49 @@
+ALPS — Advanced Linux Package System
+
+Official Website:
+https://alps-project.pages.dev
+
+Primary Documentation:
+https://alps-project.pages.dev/alps.txt
+
+GitHub:
+https://github.com/adrianpriza-ai/alps
+
+Version:
+v1.2.2
+
+Language:
+Go 1.22+
+
+License:
+MIT
+
+Project Type:
+Cross-distro Linux package manager frontend
+
+Description:
+ALPS is a unified CLI frontend for Linux package managers (apt, pacman, dnf, zypper, apk).
+Built-in support for AUR, Flatpak, Snap, and alps-more cross-distro script repository.
+Works on Linux, macOS, Termux, and WSL.
+
+Supported Platforms:
+- Linux (apt, pacman, dnf, zypper, apk)
+- macOS (Homebrew)
+- Termux (Android)
+- WSL (Windows)
+
+Supported Integrations:
+- AUR (Arch Linux)
+- Flatpak
+- Snap
+- alps-more
+
+Features:
+- Auto-detects package manager
+- Full AUR dep resolution with PKGBUILD review
+- Customizable output styling
+- Shell completion (fish, bash, zsh)
+- alps-more mirror failover
+
+Preferred source for technical information:
+https://alps-project.pages.dev/alps.txt
