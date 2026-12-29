@@ -24,7 +24,7 @@ func TestYesSupportExtra(t *testing.T) {
 	if !YesSupported("flatpak") {
 		t.Error("flatpak should support -y")
 	}
-	for _, name := range []string{"snap", "winget"} {
+	for _, name := range []string{"snap", "winget", "scoop"} {
 		if YesSupported(name) {
 			t.Errorf("%s should not support -y", name)
 		}
@@ -33,7 +33,7 @@ func TestYesSupportExtra(t *testing.T) {
 	if got := BuildExtraFlagsExt("flatpak", Flags{NoConfirm: true}); !reflect.DeepEqual(got, []string{"-y"}) {
 		t.Errorf("flatpak NoConfirm flags = %v, want [-y]", got)
 	}
-	for _, name := range []string{"snap", "winget"} {
+	for _, name := range []string{"snap", "winget", "scoop"} {
 		if got := BuildExtraFlagsExt(name, Flags{NoConfirm: true}); len(got) != 0 {
 			t.Errorf("%s NoConfirm flags = %v, want none", name, got)
 		}
@@ -113,6 +113,29 @@ func TestVerbArgsCarryNativeFlags(t *testing.T) {
 		}
 		if !reflect.DeepEqual(got, tt.want) {
 			t.Errorf("%s: got %v, want %v", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestScoopBackendCommands(t *testing.T) {
+	cases := map[string][]string{
+		"install": {"scoop", "install"},
+		"remove":  {"scoop", "uninstall"},
+		"purge":   {"scoop", "uninstall", "--purge"},
+		"search":  {"scoop", "search"},
+		"show":    {"scoop", "info"},
+		"list":    {"scoop", "list"},
+		"update":  {"scoop", "status"},
+		"upgrade": {"scoop", "update", "--all"},
+	}
+	for verb, want := range cases {
+		got, ok := Lookup("scoop", verb)
+		if !ok {
+			t.Errorf("Lookup(scoop, %s) not found", verb)
+			continue
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("Lookup(scoop, %s) = %v, want %v", verb, got, want)
 		}
 	}
 }

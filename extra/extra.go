@@ -17,7 +17,7 @@ type Backend = pkgregistry.Backend
 // Flags holds all parsed alps meta-flags from user args.
 type Flags = pkgregistry.Flags
 
-var reg = pkgregistry.New([]string{"snap", "flatpak", "winget"})
+var reg = pkgregistry.New([]string{"snap", "flatpak", "winget", "scoop"})
 
 // extraVerbs maps backend names to verbs that are supported outside of
 // CmdMap. These are commands the backend handles through its own logic
@@ -26,6 +26,7 @@ var extraVerbs = map[string]map[string]bool{
 	"snap":    {"purge": true, "show": true, "upgrade": true},
 	"flatpak": {"purge": true, "show": true, "upgrade": true, "clean": true},
 	"winget":  {"purge": true, "show": true, "upgrade": true},
+	"scoop":   {"purge": true, "show": true, "upgrade": true},
 }
 
 func init() {
@@ -86,6 +87,23 @@ func init() {
 			"upgrade": {"winget.exe", "upgrade", "--all"},
 		},
 	})
+
+	// scoop (Windows package manager, used from WSL)
+	reg.Register(Backend{
+		Name: "scoop",
+		Bin:  "scoop",
+		Sudo: false,
+		CmdMap: map[string][]string{
+			"install": {"scoop", "install"},
+			"remove":  {"scoop", "uninstall"},
+			"purge":   {"scoop", "uninstall", "--purge"},
+			"search":  {"scoop", "search"},
+			"show":    {"scoop", "info"},
+			"list":    {"scoop", "list"},
+			"update":  {"scoop", "status"},
+			"upgrade": {"scoop", "update", "--all"},
+		},
+	})
 }
 
 // extraVerbsSupported reports verbs handled outside of CmdMap.
@@ -105,6 +123,12 @@ func isWingetAvailable() bool {
 	return err == nil
 }
 
+// isScoopAvailable checks if the Scoop shim is available in WSL.
+func isScoopAvailable() bool {
+	_, err := exec.LookPath("scoop")
+	return err == nil
+}
+
 // IsAvailable checks if a specific backend is available.
 func IsAvailable(backendName string) bool {
 	switch backendName {
@@ -114,6 +138,8 @@ func IsAvailable(backendName string) bool {
 		return platform.HasFlatpak()
 	case "winget":
 		return platform.IsWSL() && isWingetAvailable()
+	case "scoop":
+		return platform.IsWSL() && isScoopAvailable()
 	default:
 		return false
 	}

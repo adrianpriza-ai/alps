@@ -84,6 +84,7 @@ var DefaultAliases = map[string]string{
 	"ed":  "edit-sources",
 	// subsystems
 	"wg": "winget",
+	"sc": "scoop",
 	"fp": "flatpak",
 	"sk": "snap",
 }

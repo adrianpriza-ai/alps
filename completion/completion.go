@@ -122,8 +122,8 @@ func aurInstalledCmd() string {
 // subcommandWords returns the valid subcommand words per subsystem, sourced
 // from cli so the generated scripts cannot drift from the command tables.
 func subcommandWords() map[string]string {
-	words := make(map[string]string, 5)
-	for _, sys := range []string{"repo", "aur", "winget", "flatpak", "snap"} {
+	words := make(map[string]string, 6)
+	for _, sys := range []string{"repo", "aur", "winget", "scoop", "flatpak", "snap"} {
 		words[sys] = strings.Join(cli.ValidSubCmds(sys), " ")
 	}
 	return words
@@ -274,6 +274,10 @@ complete -c alps -n 'set -l t (commandline -poc); contains -- "$t[2]" snap sk; a
 complete -c alps -n 'set -l t (commandline -poc); contains -- "$t[2]" winget wg; and test (count $t) -eq 2' \
     -a '%s' -d 'winget subcommand'
 
+# scoop subcommands (sc alias included)
+complete -c alps -n 'set -l t (commandline -poc); contains -- "$t[2]" scoop sc; and test (count $t) -eq 2' \
+    -a '%s' -d 'scoop subcommand'
+
 # top-level install/search → all repo packages
 complete -c alps -n 'set -l t (commandline -poc); contains -- "$t[2]" install ins search se; and test (count $t) -eq 2' \
     -a "(%s)" -d 'package'
@@ -292,6 +296,7 @@ complete -c alps -n 'set -l t (commandline -poc); contains -- "$t[2]" remove rm 
 		subcmds["flatpak"],
 		subcmds["snap"],
 		subcmds["winget"],
+		subcmds["scoop"],
 		pkgList,
 		installedList)
 }
@@ -394,6 +399,13 @@ _alps_completions() {
                     ;;
             esac
             ;;
+        scoop)
+            case "${words[2]}" in
+                *)
+                    COMPREPLY=($(compgen -W "%s" -- "$cur"))
+                    ;;
+            esac
+            ;;
         flatpak)
             case "${words[2]}" in
                 *)
@@ -420,6 +432,7 @@ complete -F _alps_completions alps
 		aurInstalled,
 		subcmds["aur"],
 		subcmds["winget"],
+		subcmds["scoop"],
 		subcmds["flatpak"],
 		subcmds["snap"])
 }
@@ -543,6 +556,15 @@ _alps() {
                             ;;
                     esac
                     ;;
+                scoop)
+                    case ${words[3]} in
+                        *)
+                            local -a scoop_subcmds
+                            scoop_subcmds=(%s)
+                            _describe 'scoop subcommand' scoop_subcmds
+                            ;;
+                    esac
+                    ;;
                 flatpak)
                     case ${words[3]} in
                         *)
@@ -575,6 +597,7 @@ _alps
 		aurInstalled,
 		subcmds["aur"],
 		subcmds["winget"],
+		subcmds["scoop"],
 		subcmds["flatpak"],
 		subcmds["snap"])
 }
@@ -588,7 +611,7 @@ func cmdDesc(cmd string) string {
 // subsystemCmds lists the commands gated by environment: they are appended
 // to the base list only when the distro or installed tooling offers them.
 var subsystemCmds = map[string]bool{
-	"aur": true, "winget": true, "flatpak": true, "snap": true,
+	"aur": true, "winget": true, "scoop": true, "flatpak": true, "snap": true,
 }
 
 // effectiveCmds returns the command list for this distro/environment,
@@ -621,6 +644,9 @@ func effectiveCmds() []string {
 	}
 	if extra.IsAvailable("winget") {
 		base = append(base, "winget")
+	}
+	if extra.IsAvailable("scoop") {
+		base = append(base, "scoop")
 	}
 
 	return base

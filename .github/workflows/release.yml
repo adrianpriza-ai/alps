@@ -487,8 +487,8 @@ jobs:
           - **Multi-distro**: Auto-detects apt, dnf, pacman, zypper, and apk
           - **AUR support**: Full dependency resolution, PKGBUILD review, yay/paru fallback
           - **alps-more**: Cross-distro script repo with version tracking and mirror failover
-          - **Extra managers**: Snap, Flatpak, and Winget integration
-          - **Security**: HTTPS-only downloads, SHA-256 verification, GPG signature checks
+          - **Extra managers**: Snap, Flatpak, Winget, and Scoop integration
+          - **Security**: HTTPS downloads with CA certificate checks, SHA-256 verification, GPG signature checks
           - **Platforms**: Linux (amd64/arm64/armv7), macOS (amd64/arm64), Termux (aarch64/arm/x86_64)
 
           ### Debian / Ubuntu (APT)

@@ -15,7 +15,7 @@
 
 ---
 
-ALPS is a Go-based frontend for `apt`, `apt-get`, `dnf`, `pacman`, `zypper`, and `apk`, plus AUR, Snap, Flatpak, Winget, and a custom script repo called alps-more. One command interface across Linux, macOS, Termux on Android, and WSL on Windows.
+ALPS is a Go-based frontend for `apt`, `apt-get`, `dnf`, `pacman`, `zypper`, and `apk`, plus AUR, Snap, Flatpak, Winget, Scoop, and a custom script repo called alps-more. One command interface across Linux, macOS, Termux on Android, and WSL on Windows.
 
 ## Features
 
@@ -26,9 +26,11 @@ ALPS is a Go-based frontend for `apt`, `apt-get`, `dnf`, `pacman`, `zypper`, and
 | **macOS support** | Full support with Homebrew integration; macOS-specific paths and behaviors |
 | **WSL support** | Works on WSL; alps-more entries can target `os = wsl` |
 | **Built-in AUR** | Full recursive dep resolution, PKGBUILD review, yay/paru fallback |
-| **Extra packages** | Snap, Flatpak, and Winget with the same command shape across all three |
+| **Extra packages** | Snap, Flatpak, Winget, and Scoop with the same command shape across all four |
+| **Local and URL installs** | `alps install <file>` installs `.deb`, `.rpm`, Arch `pkg.tar.*`, Alpine `.apk`, Android `.apk`, macOS `.app`/`.pkg`/`.dmg`; `alps install <https-url>` downloads the file first |
+| **Safe downloads** | HTTPS verifies the server certificate against the system CA store; plain HTTP gives a warning |
 | **alps-more** | Cross-distro script repo with version tracking, mirror failover, and remote installs from 17 git forges: GitHub, GitLab, Codeberg, Gitea, Gitee, GitCode, AtomGit, CNB (cnb.cool), Hugging Face, SourceHut, Savannah, kernel.org, SourceForge, Freedesktop, Pagure, Salsa, and more |
-| **Security** | HTTPS-only downloads, SHA-256 verification, signed APT repositories, response size limits (10MB manifests, 10MB scripts, 100MB downloads, per-file `{SIZE}` caps) |
+| **Security** | HTTPS downloads with CA certificate checks (plain HTTP package URLs show a warning), SHA-256 verification, signed APT repositories, response size limits (10MB manifests, 10MB scripts, 100MB downloads, per-file `{SIZE}` caps) |
 | **Customizable** | Colors, symbols, header, aliases, all via the config file |
 | **Completion** | fish, bash, zsh; distro-aware, with an AUR name cache and live package completion |
 | **Build isolation** | Per-package build directories (`~/.cache/alps/more/<pkg>/`) |
@@ -116,6 +118,15 @@ alps completion zsh > $(brew --prefix)/share/zsh/site-functions/_alps
 
 Completion is environment-aware: AUR subcommands only appear on Arch, snap only on Debian/Ubuntu, neither on Termux. Tab-completing `alps aur install` draws from a local AUR name cache populated by every search. `alps repo install [TAB]` completes live from the alps-more cache.
 
+## Self-update
+
+```bash
+alps self-update --check   # check whether a newer release exists
+alps self-update           # download, verify and replace the binary in place
+```
+
+`self-update` asks GitHub for the latest release, downloads the asset for your OS and CPU, verifies its SHA-256 against the release `SHA256SUMS` asset, and replaces the running binary. Downloads are HTTPS-only and redirects to plain HTTP are refused. If the install directory is not writable, alps asks for privilege escalation to install the new binary. If alps was installed by a package manager (apt/dpkg, pacman, rpm with dnf/yum/zypper, apk, Termux pkg, Homebrew, snap or flatpak), `self-update` refuses to replace the binary and tells you how to update alps with that package manager. With `--check`, it only checks for an update and prints that guidance.
+
 ## Global Flags
 
 | Flag | Description | Supported Subsystems |
@@ -133,7 +144,7 @@ alps <command> [args]
 
 | Command | Description |
 |-|-|
-| `install <pkg>` | Install from repo or fallback (auto-detected) |
+| `install <pkg\|file\|url>` | Install from repo, a local package file, or a URL |
 | `remove <pkg>` | Remove package |
 | `purge <pkg>` | Remove package and config/data |
 | `search <query>` | Search repo + AUR simultaneously (AUR only for Arch Linux) |
@@ -147,10 +158,11 @@ alps <command> [args]
 | `clean` | Clean all cached packages |
 | `repo <subcommand>` | Manage alps-more packages |
 | `aur <subcommand>` | AUR management (Arch only) |
-| `snap/flatpak/winget <subcommand>` | Manage that package manager directly |
+| `snap/flatpak/winget/scoop <subcommand>` | Manage that package manager directly |
 | `completion <shell>` | Generate shell completion |
 | `config-show` | Show active config and paths |
 | `aliases` | Show active aliases |
+| `self-update [--check]` | Update the alps binary from the latest GitHub release (HTTPS + SHA-256) |
 | `version` | Show version |
 | `help` | Show help |
 
@@ -169,7 +181,7 @@ Unknown commands error out instead of being passed silently to the backend.
 | `ug` | upgrade | `ac` | autoclean |
 | `fug` | full-upgrade | `cl` | clean |
 | `fp` | flatpak | `sk` | snap |
-| `wg` | winget |  |  |
+| `wg` | winget | `sc` | scoop |
 
 **Subcommand-only** (work inside any subsystem that has a matching subcommand):
 
@@ -279,17 +291,35 @@ alps aur build-local [dir]      # build from a local PKGBUILD directory
 alps aur fetch-abs <pkg>        # fetch official PKGBUILD (asp or Arch GitLab)
 ```
 
-## Extra Packages (Snap, Flatpak, Winget)
+## Extra Packages (Snap, Flatpak, Winget, Scoop)
 
 ```bash
 alps snap install <pkg>     # Snap (Ubuntu/Debian)
 alps flatpak install <pkg>  # Flatpak
 alps winget install <pkg>   # Winget (WSL)
+alps scoop install <pkg>    # Scoop (WSL)
 ```
 
 Each backend supports `install`, `remove`, `purge`, `search`, `show`, `list`, `update`, and `upgrade`; snap and flatpak also support `autoremove`/`clean` where the manager allows it.
 
-Snap is available on Debian/Ubuntu and offered as a fallback when apt can't find a package. Winget is available on WSL.
+Snap is available on Debian/Ubuntu and offered as a fallback when apt can't find a package. Winget and Scoop are available on WSL.
+
+## Local and URL Installs
+
+```bash
+alps install ./app.deb            # Debian/Ubuntu package
+alps install ./app.rpm            # Fedora/openSUSE/RHEL package
+alps install ./app.pkg.tar.zst    # Arch package
+alps install ./app.apk            # Android APK on Android/Termux, Alpine package on Alpine
+alps install ./MyApp.app          # macOS app bundle
+alps install ./MyApp.pkg          # macOS installer package
+alps install ./MyApp.dmg          # macOS disk image
+alps install https://example.com/app.deb
+```
+
+For URLs, alps downloads the file to a temporary directory and installs it by extension. HTTPS downloads verify the server certificate with the system CA store and check the host name. This is not a full browser security model. Plain `http://` URLs show a warning because the file is not encrypted and can be changed in transit. Downloads are capped at 1 GB.
+
+Android APKs use `termux-open` (opens the Android package installer), or `adb install`, or `pm install` when available. macOS `.app` bundles and `.dmg` images copy the app to `/Applications`; `.pkg` files use `installer`.
 
 ## alps-more
 

@@ -109,7 +109,7 @@ func TestGeneratedScriptsMatchCliTables(t *testing.T) {
 			if strings.Contains(out, "%!") {
 				t.Errorf("%s script contains a malformed format verb (%%!)", shell)
 			}
-			for _, sys := range []string{"aur", "repo", "winget", "flatpak", "snap"} {
+			for _, sys := range []string{"aur", "repo", "winget", "scoop", "flatpak", "snap"} {
 				words := strings.Join(cli.ValidSubCmds(sys), " ")
 				if !strings.Contains(out, words) {
 					t.Errorf("%s script missing the cli.ValidSubCmds(%q) list %q", shell, sys, words)
@@ -149,7 +149,7 @@ func TestGeneratedScriptsMatchCliTables(t *testing.T) {
 				if inlineDescribeList.MatchString(out) {
 					t.Errorf("zsh script passes an inline list to _describe")
 				}
-				for _, sys := range []string{"repo", "aur", "winget", "flatpak", "snap"} {
+				for _, sys := range []string{"repo", "aur", "winget", "scoop", "flatpak", "snap"} {
 					if !strings.Contains(out, "local -a "+sys+"_subcmds") ||
 						!strings.Contains(out, "_describe '"+sys+" subcommand' "+sys+"_subcmds") {
 						t.Errorf("zsh script missing array-based _describe for %q", sys)

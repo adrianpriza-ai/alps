@@ -11,8 +11,8 @@ import (
 var hardCommands = map[string]bool{
 	"help": true, "--help": true, "-h": true,
 	"version": true, "--version": true,
-	"aliases": true, "config-show": true, "completion": true,
-	"repo": true, "aur": true, "winget": true, "flatpak": true, "snap": true,
+	"aliases": true, "config-show": true, "completion": true, "self-update": true,
+	"repo": true, "aur": true, "winget": true, "scoop": true, "flatpak": true, "snap": true,
 	"install": true, "remove": true, "purge": true,
 	"update": true, "upgrade": true, "full-upgrade": true,
 	"search": true, "show": true, "list": true,
@@ -49,6 +49,7 @@ var commandHelp = [][3]string{
 	{"help", "", "show this help"},
 	{"aliases", "", "show active aliases"},
 	{"config-show", "", "show config & paths"},
+	{"self-update", " [--check]", "update alps to latest release"},
 	{"version", "", "binary version"},
 }
 
@@ -145,6 +146,16 @@ var subCmdHelp = map[string][][3]string{
 		{"list", "", "list installed winget packages"}, {"update", "", "list upgradable winget packages"},
 		{"upgrade", "", "upgrade all winget packages"},
 	},
+	"scoop": {
+		{"install", " <pkg>", "install via scoop"},
+		{"remove", " <pkg>", "remove via scoop"},
+		{"purge", " <pkg>", "remove a scoop package and its data"},
+		{"search", " <query>", "search scoop packages"},
+		{"show", " <pkg>", "show scoop package info"},
+		{"list", "", "list installed scoop packages"},
+		{"update", "", "list upgradable scoop packages"},
+		{"upgrade", "", "upgrade all scoop packages"},
+	},
 	"flatpak": {
 		{"install", " <pkg>", "install from flathub"},
 		{"remove", " <pkg>", "remove flatpak"},
@@ -203,6 +214,10 @@ var validSubCmds = map[string]map[string]bool{
 		"remove": true, "purge": true, "search": true, "upgrade": true, "clean": true,
 	},
 	"winget": {
+		"install": true, "remove": true, "purge": true, "search": true,
+		"show": true, "list": true, "update": true, "upgrade": true,
+	},
+	"scoop": {
 		"install": true, "remove": true, "purge": true, "search": true,
 		"show": true, "list": true, "update": true, "upgrade": true,
 	},

@@ -24,6 +24,7 @@ import (
 	"github.com/adrianpriza-ai/alps/platform"
 	"github.com/adrianpriza-ai/alps/priv"
 	"github.com/adrianpriza-ai/alps/runner"
+	"github.com/adrianpriza-ai/alps/selfupdate"
 	"github.com/adrianpriza-ai/alps/ui"
 )
 
@@ -61,6 +62,8 @@ func main() {
 		ui.PrintAliases(cfg)
 	case "config-show":
 		ui.PrintConfigShow(cfg)
+	case "self-update":
+		runSelfUpdate(args, cfg)
 	default:
 		resolved, err := cli.ResolveCmd(cmd, cfg)
 		if err != nil {
@@ -79,6 +82,8 @@ func dispatchResolved(resolved string, args []string, cfg *config.Config) {
 		runAUR(args, cfg)
 	case "winget":
 		runWinget(args, cfg)
+	case "scoop":
+		runScoop(args, cfg)
 	case "flatpak":
 		runFlatpak(args, cfg)
 	case "snap":
@@ -105,9 +110,22 @@ func needsSudo(backend string) bool {
 }
 
 func runPkg(subcmd string, args []string, cfg *config.Config) {
-	backend := detectBackend()
 	ui.PrintHeader(cfg)
 
+	if subcmd == "install" {
+		remaining, handled, ok := handleFileInstallArgs(args, cfg)
+		if !ok {
+			return
+		}
+		if handled {
+			if rest, _ := splitFlagsAll(remaining); len(rest) == 0 {
+				return
+			}
+			args = remaining
+		}
+	}
+
+	backend := detectBackend()
 	if backend == "" {
 		ui.Msg(cfg, ui.LevelError, "No supported package manager found (apt/dnf/pacman/zypper/apk/brew)")
 		os.Exit(1)
@@ -835,9 +853,13 @@ func isFilePath(s string) bool {
 	return strings.HasSuffix(lower, ".pkg.tar.zst") ||
 		strings.HasSuffix(lower, ".pkg.tar.xz") ||
 		strings.HasSuffix(lower, ".pkg.tar.gz") ||
+		strings.HasSuffix(lower, ".pkg.tar.bz2") ||
 		strings.HasSuffix(lower, ".deb") ||
 		strings.HasSuffix(lower, ".rpm") ||
-		strings.HasSuffix(lower, ".apk")
+		strings.HasSuffix(lower, ".apk") ||
+		strings.HasSuffix(lower, ".pkg") ||
+		strings.HasSuffix(lower, ".dmg") ||
+		strings.HasSuffix(lower, ".app")
 }
 
 // normalizeLocalFile adds a ./ prefix when a local package file has no path
@@ -1147,6 +1169,59 @@ func appendAURNamesCache(pkgs []aur.Package) {
 		return
 	}
 	ok = true
+}
+
+func runSelfUpdate(args []string, cfg *config.Config) {
+	ui.PrintHeader(cfg)
+
+	checkOnly := false
+	for _, a := range args {
+		switch a {
+		case "--check", "-c", "check":
+			checkOnly = true
+		case "-h", "--help":
+			ui.Msgf(cfg, ui.LevelInfo, "Usage: alps self-update [--check]")
+			return
+		default:
+			ui.Msgf(cfg, ui.LevelError, "Unknown argument %q. Usage: alps self-update [--check]", a)
+			os.Exit(1)
+		}
+	}
+
+	upd, err := selfupdate.Check(Version)
+	if err != nil {
+		ui.Msgf(cfg, ui.LevelError, "update check failed: %v", err)
+		os.Exit(1)
+	}
+	if !upd.Available() {
+		ui.Msgf(cfg, ui.LevelOK, "alps is up to date (%s)", upd.Latest)
+		return
+	}
+
+	ui.Msgf(cfg, ui.LevelInfo, "Update available: %s -> %s", upd.Current, upd.Latest)
+	if mgr, updateCmd, ok := selfupdate.PackageManager(); ok {
+		ui.Msgf(cfg, ui.LevelWarn, "alps was installed by %s.", mgr)
+		if updateCmd != "" {
+			ui.Msgf(cfg, ui.LevelInfo, "Update alps with: %s", updateCmd)
+		} else {
+			ui.Msgf(cfg, ui.LevelInfo, "Update alps with your system package manager.")
+		}
+		if !checkOnly {
+			ui.Msgf(cfg, ui.LevelInfo, "self-update does not replace a binary managed by a package manager.")
+		}
+		return
+	}
+	if checkOnly {
+		ui.Msgf(cfg, ui.LevelInfo, "Run 'alps self-update' to install %s", upd.Latest)
+		return
+	}
+
+	ui.Msgf(cfg, ui.LevelInfo, "Downloading %s and verifying SHA-256...", upd.AssetName)
+	if err := upd.Apply(); err != nil {
+		ui.Msgf(cfg, ui.LevelError, "self-update failed: %v", err)
+		os.Exit(1)
+	}
+	ui.Msgf(cfg, ui.LevelOK, "Updated alps to %s", upd.Latest)
 }
 
 func runRepo(args []string, cfg *config.Config) {
@@ -1463,47 +1538,55 @@ func runSnap(args []string, cfg *config.Config) {
 }
 
 func runWinget(args []string, cfg *config.Config) {
+	runExtraSubsystem("winget", "winget is not available (WSL only)", args, cfg)
+}
+
+func runScoop(args []string, cfg *config.Config) {
+	runExtraSubsystem("scoop", "scoop is not available (WSL only)", args, cfg)
+}
+
+func runExtraSubsystem(name, unavailable string, args []string, cfg *config.Config) {
 	ui.PrintHeader(cfg)
 
-	if !extra.IsAvailable("winget") {
-		ui.Msg(cfg, ui.LevelError, "winget is not available (WSL only)")
+	if !extra.IsAvailable(name) {
+		ui.Msg(cfg, ui.LevelError, unavailable)
 		os.Exit(1)
 	}
 
 	if len(args) == 0 {
-		ui.Msgf(cfg, ui.LevelError, "Usage: alps winget <%s> [args]", strings.Join(cli.ValidSubCmds("winget"), "|"))
+		ui.Msgf(cfg, ui.LevelError, "Usage: alps %s <%s> [args]", name, strings.Join(cli.ValidSubCmds(name), "|"))
 		os.Exit(1)
 	}
 
 	rawSubcmd := args[0]
-	subcmd, err := cli.ResolveSubCmd("winget", rawSubcmd, cfg)
+	subcmd, err := cli.ResolveSubCmd(name, rawSubcmd, cfg)
 	if err != nil {
 		ui.Msgf(cfg, ui.LevelError, "%v", err)
 		os.Exit(1)
 	}
 	rest := args[1:]
 	pkgs, restFlags := pack.ParseFlagsExt(rest)
-	warnUnsupportedExtraFlags("winget", restFlags, cfg)
+	warnUnsupportedExtraFlags(name, restFlags, cfg)
 
 	switch subcmd {
 	case "install":
-		extraBackendInstall("winget", pkgs, restFlags, cfg)
+		extraBackendInstall(name, pkgs, restFlags, cfg)
 	case "remove":
-		extraBackendRemove("winget", pkgs, restFlags, cfg)
+		extraBackendRemove(name, pkgs, restFlags, cfg)
 	case "purge":
-		extraBackendPurge("winget", pkgs, restFlags, cfg)
+		extraBackendPurge(name, pkgs, restFlags, cfg)
 	case "search":
-		extraBackendSearch("winget", rest, pkgs, restFlags, cfg)
+		extraBackendSearch(name, rest, pkgs, restFlags, cfg)
 	case "show":
-		extraBackendShow("winget", pkgs, restFlags, cfg)
+		extraBackendShow(name, pkgs, restFlags, cfg)
 	case "list":
-		extraBackendList("winget", cfg)
+		extraBackendList(name, cfg)
 	case "update":
-		extraBackendUpdate("winget", restFlags, cfg)
+		extraBackendUpdate(name, restFlags, cfg)
 	case "upgrade":
-		extraBackendUpgrade("winget", restFlags, cfg)
+		extraBackendUpgrade(name, restFlags, cfg)
 	default:
-		ui.Msgf(cfg, ui.LevelError, "Unknown winget subcommand: %s", subcmd)
+		ui.Msgf(cfg, ui.LevelError, "Unknown %s subcommand: %s", name, subcmd)
 		os.Exit(1)
 	}
 }

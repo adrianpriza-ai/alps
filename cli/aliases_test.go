@@ -160,7 +160,7 @@ func TestSubCmdsContainsAURUpdate(t *testing.T) {
 // every valid subcommand must have a help row, and every help row must name
 // a valid subcommand.
 func TestSubCmdHelpCoversEverySubCmd(t *testing.T) {
-	for _, sys := range []string{"aur", "repo", "winget", "flatpak", "snap"} {
+	for _, sys := range []string{"aur", "repo", "winget", "scoop", "flatpak", "snap"} {
 		rows := SubCmdHelp(sys)
 		if rows == nil {
 			t.Fatalf("SubCmdHelp(%q) = nil, want rows", sys)
@@ -195,7 +195,7 @@ func TestSubCmdHelpCoversEverySubCmd(t *testing.T) {
 // sections by SubCmdHelp.
 func TestCoreHelpRowsCoversCommands(t *testing.T) {
 	subsystems := map[string]bool{
-		"repo": true, "aur": true, "winget": true, "flatpak": true, "snap": true,
+		"repo": true, "aur": true, "winget": true, "scoop": true, "flatpak": true, "snap": true,
 	}
 	rows := CoreHelpRows()
 	labelled := make(map[string]bool, len(rows))

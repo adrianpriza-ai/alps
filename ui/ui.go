@@ -239,6 +239,18 @@ func PrintHelp(cfg *config.Config) {
 		fmt.Println()
 	}
 
+	if extra.IsAvailable("winget") {
+		printSectionTitle(cfg, "Winget")
+		printRows(cfg, 19, cli.SubCmdHelp("winget"))
+		fmt.Println()
+	}
+
+	if extra.IsAvailable("scoop") {
+		printSectionTitle(cfg, "Scoop")
+		printRows(cfg, 19, cli.SubCmdHelp("scoop"))
+		fmt.Println()
+	}
+
 	fmt.Printf("  %sOther commands are passed directly to your system's package manager.%s\n\n", s.ColorDim, s.ColorReset)
 }
 

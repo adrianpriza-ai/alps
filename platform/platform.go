@@ -34,7 +34,7 @@ import (
 // check gates the entire privilege-escalation decision, so they are only
 // trusted when the Termux prefix directory actually exists on the machine.
 func IsTermux() bool {
-	if runtime.GOOS != "linux" {
+	if runtime.GOOS != "linux" && runtime.GOOS != "android" {
 		return false
 	}
 	prefix := os.Getenv("PREFIX")
