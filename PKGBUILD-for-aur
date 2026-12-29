@@ -25,7 +25,7 @@ optdepends=(
     'shadow: alps-more entries using useradd/userdel'
 )
 source=("$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
-sha256sums=('011f211fbd84966efdfcbc66f0da23e84c3fb2cc89458d099f7f291fba6eb539')
+sha256sums=('ab23ea4cc7ec72bec4708b23971846e1d517add875c926b7a8eaebcb834277c6')
 
 prepare() {
     cd "alps-$pkgver"

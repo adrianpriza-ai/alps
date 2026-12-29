@@ -40,12 +40,12 @@ source_armv7h=(
   "SHA256SUMS::${url}/releases/download/v${pkgver}/SHA256SUMS"
 )
 
-sha256sums_x86_64=('3b6f4554c6445747a48645353038136ffc731cdb7bdddeadc31781165754a122'
-                   'd10318cc41af7f4d234bb3c11240efba1c7485c336329fb84282ddddbd1b8fa5')
-sha256sums_aarch64=('17c45daf8e4b99021af692fca13e8b6814d54769335dec62e174a87eef6b10ce'
-                    'd10318cc41af7f4d234bb3c11240efba1c7485c336329fb84282ddddbd1b8fa5')
-sha256sums_armv7h=('f01714cb4e9cfd0ac9acc73568c0818edbde479962a62aa4e4e31caffad28461'
-                   'd10318cc41af7f4d234bb3c11240efba1c7485c336329fb84282ddddbd1b8fa5')
+sha256sums_x86_64=('552a395d6fae06acdb4f78385d7950670dbadf5a9f43dbecab8d6643d928ec31'
+                   '6a3f9be6a338590d42649e6a58a464ac59f11876c65c9a13d22e2c564a058629')
+sha256sums_aarch64=('b48e63d811c2fa2ce30d859b05ac5cfddbe446a9fe193640041ed6ba35dc719d'
+                    '6a3f9be6a338590d42649e6a58a464ac59f11876c65c9a13d22e2c564a058629')
+sha256sums_armv7h=('40797081387934221d6c39f3d18b9f103a43737a5a07f40d7c4e4e1d885b3e57'
+                   '6a3f9be6a338590d42649e6a58a464ac59f11876c65c9a13d22e2c564a058629')
 
 generate_completions() {
   local src="$1" dest="$2"
