@@ -12,12 +12,11 @@ on:
         required: true
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 permissions:
   contents: read
-  pull-requests: read
 
 env:
   # Workflow input routed through env so no ${{ }} interpolation ever lands
@@ -29,6 +28,13 @@ jobs:
     name: Pre-Release Validation
     runs-on: ubuntu-latest
     steps:
+      - name: Validate release tag
+        run: |
+          case "$TAG" in
+            v[0-9]*) ;;
+            *) echo "Release tag must start with 'v' followed by a version (example: v1.2.2), got: $TAG" >&2; exit 1 ;;
+          esac
+
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -96,7 +102,7 @@ jobs:
           GOARM: ${{ matrix.goarm }}
         run: |
           go build \
-            -ldflags="-s -w -X main.Version=$TAG" \
+            -trimpath -ldflags="-s -w -X main.Version=$TAG" \
             -o ${{ matrix.output }} .
 
       - name: Upload artifact
@@ -192,19 +198,32 @@ jobs:
         with:
           path: artifacts/
 
+      - name: Verify binary version and generate completions
+        run: |
+          BIN=artifacts/alps-linux-amd64/alps-linux-amd64
+          chmod +x "$BIN"
+          "$BIN" version | grep -qF "$TAG" || {
+            echo "Built binary version does not match $TAG" >&2
+            exit 1
+          }
+
+          # Completions are shell scripts — generate once from the native amd64
+          # binary to avoid "Exec format error" on arm64/armv7. Adapt them for
+          # both the `alps` and `alps-pm` command names.
+          mkdir -p /tmp/alps-completions
+          "$BIN" completion bash \
+            | sed 's/^complete -F _alps_completions alps$/complete -F _alps_completions alps alps-pm/' \
+            > /tmp/alps-completions/alps
+          cp /tmp/alps-completions/alps /tmp/alps-completions/alps-pm
+          "$BIN" completion fish > /tmp/alps-completions/alps.fish
+          sed 's/-c alps /-c alps-pm /g' /tmp/alps-completions/alps.fish \
+            > /tmp/alps-completions/alps-pm.fish
+          "$BIN" completion zsh \
+            | sed '1s/^#compdef alps$/#compdef alps alps-pm/' \
+            > /tmp/alps-completions/_alps
+
       - name: Build .deb packages
         run: |
-
-          # Completions are shell scripts — identical for every arch.
-          # Generate them once from the native amd64 binary to avoid
-          # "Exec format error" when trying to run arm64/armv7 binaries
-          # on the amd64 runner.
-          chmod +x artifacts/alps-linux-amd64/alps-linux-amd64
-          mkdir -p /tmp/alps-completions
-          artifacts/alps-linux-amd64/alps-linux-amd64 completion fish > /tmp/alps-completions/alps.fish
-          artifacts/alps-linux-amd64/alps-linux-amd64 completion bash > /tmp/alps-completions/alps
-          artifacts/alps-linux-amd64/alps-linux-amd64 completion zsh > /tmp/alps-completions/_alps
-
           for ARCH in amd64 arm64 armv7; do
             rm -rf pkg
 
@@ -220,7 +239,9 @@ jobs:
             chmod +x pkg/usr/local/bin/alps
 
             cp /tmp/alps-completions/alps.fish pkg/usr/share/fish/vendor_completions.d/alps.fish
+            cp /tmp/alps-completions/alps-pm.fish pkg/usr/share/fish/vendor_completions.d/alps-pm.fish
             cp /tmp/alps-completions/alps pkg/usr/share/bash-completion/completions/alps
+            cp /tmp/alps-completions/alps-pm pkg/usr/share/bash-completion/completions/alps-pm
             cp /tmp/alps-completions/_alps pkg/usr/share/zsh/site-functions/_alps
 
             cp packaging/alps-archive-keyring.gpg pkg/usr/share/keyrings/alps-archive-keyring.gpg
@@ -291,18 +312,31 @@ jobs:
         with:
           path: artifacts/
 
+      - name: Generate Termux completions
+        run: |
+          # Termux binaries target Android and cannot run on ubuntu-latest.
+          # Run a host-native binary with the Termux environment and prefix
+          # present so platform.IsTermux() bakes in Termux paths and command
+          # gating rather than Ubuntu ones.
+          sudo mkdir -p /data/data/com.termux/files/usr
+          chmod +x artifacts/alps-linux-amd64/alps-linux-amd64
+          mkdir -p /tmp/alps-completions
+          export TERMUX_VERSION=1 PREFIX=/data/data/com.termux/files/usr
+          BIN=artifacts/alps-linux-amd64/alps-linux-amd64
+          "$BIN" completion bash \
+            | sed 's/^complete -F _alps_completions alps$/complete -F _alps_completions alps alps-pm/' \
+            > /tmp/alps-completions/alps
+          cp /tmp/alps-completions/alps /tmp/alps-completions/alps-pm
+          "$BIN" completion fish > /tmp/alps-completions/alps.fish
+          sed 's/-c alps /-c alps-pm /g' /tmp/alps-completions/alps.fish \
+            > /tmp/alps-completions/alps-pm.fish
+          "$BIN" completion zsh \
+            | sed '1s/^#compdef alps$/#compdef alps alps-pm/' \
+            > /tmp/alps-completions/_alps
+
       - name: Build Termux .deb packages
         run: |
           VERSION=${TAG#v}
-
-          # Completions are shell scripts — identical for every arch.
-          # Generate them once from the native amd64 Linux binary, since the
-          # Termux binaries are built for Android and can't run on this runner.
-          chmod +x artifacts/alps-linux-amd64/alps-linux-amd64
-          mkdir -p /tmp/alps-completions
-          artifacts/alps-linux-amd64/alps-linux-amd64 completion fish > /tmp/alps-completions/alps.fish
-          artifacts/alps-linux-amd64/alps-linux-amd64 completion bash > /tmp/alps-completions/alps
-          artifacts/alps-linux-amd64/alps-linux-amd64 completion zsh > /tmp/alps-completions/_alps
 
           mkdir -p termux-debs
 
@@ -358,7 +392,9 @@ jobs:
             "files": {
               "$BIN": "bin/alps",
               "/tmp/alps-completions/alps.fish": "share/fish/vendor_completions.d/alps.fish",
+              "/tmp/alps-completions/alps-pm.fish": "share/fish/vendor_completions.d/alps-pm.fish",
               "/tmp/alps-completions/alps": "share/bash-completion/completions/alps",
+              "/tmp/alps-completions/alps-pm": "share/bash-completion/completions/alps-pm",
               "/tmp/alps-completions/_alps": "share/zsh/site-functions/_alps",
               "packaging/alps-archive-keyring.gpg": "share/keyrings/alps-archive-keyring.gpg",
               "/tmp/termux-apt/alps.list": "etc/apt/sources.list.d/alps.list"
@@ -392,18 +428,17 @@ jobs:
       - name: Download all artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          path: artifacts/
+          path: binaries
+          merge-multiple: true
 
-      - name: Collect binaries
-        run: |
-          mkdir -p binaries
-          find artifacts/ -type f -exec cp {} binaries/ \;
-          cp packaging/alps-archive-keyring.gpg binaries/
-          cp packaging/alps-archive-keyring.asc binaries/
+      - name: Collect keyrings
+        run: cp packaging/alps-archive-keyring.gpg packaging/alps-archive-keyring.asc binaries/
 
       - name: Generate checksums
         working-directory: binaries
-        run: sha256sum * > SHA256SUMS
+        run: |
+          sha256sum * > SHA256SUMS
+          sha256sum -c --quiet SHA256SUMS
 
       - name: Sign checksums
         env:
@@ -412,14 +447,30 @@ jobs:
         working-directory: binaries
         run: |
           if [ -n "$APT_GPG_PRIVATE_KEY" ]; then
-            export GPG_TTY=$(tty || echo /dev/null)
+            export GPG_TTY=$(tty 2>/dev/null || echo /dev/null)
             mkdir -p ~/.gnupg
             chmod 700 ~/.gnupg
             echo "allow-loopback-pinentry" >> ~/.gnupg/gpg-agent.conf
             echo "pinentry-mode loopback" >> ~/.gnupg/gpg.conf
             gpgconf --kill gpg-agent
+
+            # Verify the signing secret matches the public key shipped in
+            # packaging/ before producing a signature clients will trust.
+            PUB_FPR=$(gpg --show-keys --with-colons ../packaging/alps-archive-keyring.asc | awk -F: '$1=="pub"{print $5; exit}')
+            if [ -z "$PUB_FPR" ]; then
+              echo "ERROR: could not read fingerprint from packaging keyring" >&2
+              exit 1
+            fi
+            echo "$APT_GPG_PRIVATE_KEY" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 3 --import 3<<<"$APT_GPG_PASSPHRASE"
+            SEC_FPR=$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1=="sec"{print $5; exit}')
+            if [ "$SEC_FPR" != "$PUB_FPR" ]; then
+              echo "ERROR: imported signing key $SEC_FPR does not match packaging public key $PUB_FPR" >&2
+              exit 1
+            fi
+
             # The passphrase is fed on fd 3, never on the command line.
-            echo "$APT_GPG_PRIVATE_KEY" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 3 --detach-sign --output SHA256SUMS.sig SHA256SUMS 3<<<"$APT_GPG_PASSPHRASE"
+            gpg --batch --yes --pinentry-mode loopback --passphrase-fd 3 --detach-sign --output SHA256SUMS.sig SHA256SUMS 3<<<"$APT_GPG_PASSPHRASE"
+            gpgv --keyring ../packaging/alps-archive-keyring.gpg --quiet SHA256SUMS.sig SHA256SUMS
           else
             echo "APT_GPG_PRIVATE_KEY not set; SHA256SUMS left unsigned"
           fi
@@ -471,10 +522,6 @@ jobs:
 
           Or download binaries from the assets below.
 
-          ### Checksums
-
-          See \`SHA256SUMS\` for file verification and \`SHA256SUMS.sig\` for its GPG signature (key in \`alps-archive-keyring.asc\`).
-
           ### Verifying the APT keyring
 
           Before trusting the APT repository, check the keyring fingerprint against the key shipped in the [repository](https://github.com/adrianpriza-ai/alps/tree/main/packaging):
@@ -483,6 +530,22 @@ jobs:
           gpg --show-keys /usr/share/keyrings/alps-archive-keyring.gpg
           \`\`\`
           EOF
+
+          if [ -f binaries/SHA256SUMS.sig ]; then
+            cat >> release_notes.md << EOF
+
+          ### Checksums
+
+          See \`SHA256SUMS\` for file verification and \`SHA256SUMS.sig\` for its GPG signature (key in \`alps-archive-keyring.asc\`).
+          EOF
+          else
+            cat >> release_notes.md << EOF
+
+          ### Checksums
+
+          See \`SHA256SUMS\` for file verification.
+          EOF
+          fi
 
       - name: Install packaging tools
         run: |
@@ -572,7 +635,7 @@ jobs:
 
           # Security: Generate signed InRelease file (requires GPG key setup)
           if [ -n "$APT_GPG_PRIVATE_KEY" ]; then
-            export GPG_TTY=$(tty || echo /dev/null)
+            export GPG_TTY=$(tty 2>/dev/null || echo /dev/null)
             mkdir -p ~/.gnupg
             chmod 700 ~/.gnupg
             echo "allow-loopback-pinentry" >> ~/.gnupg/gpg-agent.conf
