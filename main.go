@@ -5,8 +5,11 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/adrianpriza-ai/alps/aur"
@@ -110,13 +113,26 @@ func runPkg(subcmd string, args []string, cfg *config.Config) {
 		os.Exit(1)
 	}
 
-	_, flags := splitFlagsAll(args)
+	operands, flags := splitFlagsAll(args)
 	dryRun := flags.DryRun
 
 	// Check if the backend supports this command
 	if !pack.CommandSupported(backend, subcmd) {
 		ui.Msgf(cfg, ui.LevelError, "Command '%s' is not supported by %s", subcmd, backend)
 		os.Exit(1)
+	}
+
+	if subcmd == "install" {
+		for _, p := range operands {
+			if _, ok := localPKGBUILDDir(p); ok && backend != "pacman" {
+				ui.Msg(cfg, ui.LevelError, "Local PKGBUILD builds are only supported with pacman on Arch Linux")
+				return
+			}
+			if _, ok := localAPKBUILDDir(p); ok && backend != "apk" {
+				ui.Msg(cfg, ui.LevelError, "Local APKBUILD builds are only supported with apk on Alpine Linux")
+				return
+			}
+		}
 	}
 
 	// Handle edit-sources command
@@ -228,14 +244,8 @@ func runWithBackendFlags(cmdArgs []string, args []string, cfg *config.Config, ba
 }
 
 func runWithBackendFlagsExt(cmdArgs []string, args []string, cfg *config.Config, backend, subcmd string, f pack.Flags) bool {
-	sudo := needsSudo(backend)
-
 	// Strip alps meta-flags from args before forwarding to backend.
 	cleanArgs, _ := pack.ParseFlagsExt(args)
-
-	// Append backend-native flags for all active alps flags. They are
-	// inserted into fullArgs before the "--" operand separator below.
-	extraFlags := pack.BuildExtraFlagsExt(backend, f)
 
 	// Report alps flags the backend cannot honour so they are never dropped silently.
 	for _, w := range pack.UnsupportedFlagWarnings(backend, f.NoConfirm, f.Force) {
@@ -245,6 +255,202 @@ func runWithBackendFlagsExt(cmdArgs []string, args []string, cfg *config.Config,
 		ui.Msgf(cfg, ui.LevelWarn, "--dry-run is preview-only for %s — no package plan shown", backend)
 	}
 
+	if subcmd == "install" {
+		if backend == "apk" {
+			return runApkInstall(cmdArgs, cleanArgs, cfg, f)
+		}
+		for i, a := range cleanArgs {
+			if isFilePath(a) {
+				cleanArgs[i] = normalizeLocalFile(a)
+			}
+		}
+	}
+
+	return runBackendCommand(cmdArgs, cleanArgs, cfg, backend, subcmd, f, nil)
+}
+
+// runApkInstall installs local .apk files with --allow-untrusted in a separate
+// command so repository package names keep normal signature verification. It
+// also builds local APKBUILD directories with abuild before installing them.
+func runApkInstall(cmdArgs []string, cleanArgs []string, cfg *config.Config, f pack.Flags) bool {
+	var files, names, apkbuildDirs []string
+	for _, a := range cleanArgs {
+		if dir, ok := localAPKBUILDDir(a); ok {
+			apkbuildDirs = append(apkbuildDirs, dir)
+			continue
+		}
+		if isFilePath(a) {
+			files = append(files, normalizeLocalFile(a))
+		} else {
+			names = append(names, a)
+		}
+	}
+	if len(names) > 0 || (len(files) == 0 && len(apkbuildDirs) == 0) {
+		if !runBackendCommand(cmdArgs, names, cfg, "apk", "install", f, nil) {
+			return false
+		}
+	}
+	if len(files) > 0 {
+		if !runBackendCommand(cmdArgs, files, cfg, "apk", "install", f, []string{"--allow-untrusted"}) {
+			return false
+		}
+	}
+	for _, dir := range apkbuildDirs {
+		if !buildLocalAPKBUILD(dir, cfg, f) {
+			return false
+		}
+	}
+	return true
+}
+
+var validUserNameRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
+func validUserName(name string) bool {
+	return name != "" && !strings.HasPrefix(name, "-") && validUserNameRe.MatchString(name)
+}
+
+// invokingUser returns the user who invoked alps through sudo or doas, and
+// whether the command came through doas.
+func invokingUser() (string, bool) {
+	if u := os.Getenv("SUDO_USER"); u != "root" && validUserName(u) {
+		return u, false
+	}
+	if u := os.Getenv("DOAS_USER"); u != "root" && validUserName(u) {
+		return u, true
+	}
+	return "", false
+}
+
+func chownToUser(path, name string) error {
+	u, err := user.Lookup(name)
+	if err != nil {
+		return err
+	}
+	uid, err := strconv.Atoi(u.Uid)
+	if err != nil {
+		return err
+	}
+	gid, err := strconv.Atoi(u.Gid)
+	if err != nil {
+		return err
+	}
+	return os.Chown(path, uid, gid)
+}
+
+// abuildCommand returns the abuild command for dir. abuild refuses to run as
+// root, so when alps itself runs under sudo or doas, the build drops back to
+// the invoking user. -r installs missing build dependencies, and -P keeps the
+// built packages in dest so only fresh output is installed.
+func abuildCommand(dir, dest string) (*exec.Cmd, error) {
+	args := []string{"-r", "-P", dest}
+	var cmd *exec.Cmd
+	if os.Geteuid() != 0 {
+		cmd = exec.Command("abuild", args...)
+	} else {
+		u, viaDoas := invokingUser()
+		if u == "" {
+			return nil, fmt.Errorf("abuild must not run as root; run alps as a regular user")
+		}
+		// MkdirTemp creates dest owned by root. Give it to the user who runs
+		// abuild so abuild can write packages into it after dropping root.
+		if err := chownToUser(dest, u); err != nil {
+			return nil, fmt.Errorf("could not give output directory to %s: %w", u, err)
+		}
+		if viaDoas {
+			cmd = exec.Command("doas", append([]string{"-u", u, "--", "abuild"}, args...)...)
+		} else {
+			cmd = exec.Command("sudo", append([]string{"-u", u, "-H", "--", "abuild"}, args...)...)
+		}
+	}
+	cmd.Dir = dir
+	return cmd, nil
+}
+
+// buildLocalAPKBUILD builds an APKBUILD with abuild and installs the .apk
+// packages it produces. abuild runs APKBUILD shell code and may install build
+// dependencies through sudo, so the review prompt comes before the build.
+func buildLocalAPKBUILD(dir string, cfg *config.Config, f pack.Flags) bool {
+	if f.DryRun {
+		ui.Msgf(cfg, ui.LevelWarn, "DRY-RUN: would build local APKBUILD in %s", dir)
+		return true
+	}
+	if _, err := exec.LookPath("abuild"); err != nil {
+		ui.Msg(cfg, ui.LevelError, "abuild is required to build APKBUILD files (install alpine-sdk)")
+		return false
+	}
+	ui.Msgf(cfg, ui.LevelInfo, "build local APKBUILD %s%s%s",
+		cfg.Style.ColorDim, dir, cfg.Style.ColorReset)
+	if !f.NoConfirm {
+		apkbuild := filepath.Join(dir, "APKBUILD")
+		if data, err := os.ReadFile(apkbuild); err == nil {
+			fmt.Println()
+			fmt.Println(string(data))
+		}
+		ui.Msg(cfg, ui.LevelWarn, "APKBUILD runs shell code during the build, and abuild -r may install build dependencies as root.")
+		if !ui.PromptYesNo("  Build and install this APKBUILD?", false) {
+			ui.Msg(cfg, ui.LevelWarn, "Cancelled.")
+			return false
+		}
+	}
+
+	dest, err := os.MkdirTemp("", "alps-apkbuild-*")
+	if err != nil {
+		ui.Msgf(cfg, ui.LevelError, "%v", err)
+		return false
+	}
+	defer os.RemoveAll(dest)
+
+	cmd, err := abuildCommand(dir, dest)
+	if err != nil {
+		ui.Msgf(cfg, ui.LevelError, "%v", err)
+		return false
+	}
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		ui.Msgf(cfg, ui.LevelError, "abuild failed: %v", err)
+		ui.Msg(cfg, ui.LevelInfo, "Check that alpine-sdk is installed, your user is in the abuild group, and abuild-keygen -a -i has been run.")
+		return false
+	}
+	built, err := findBuiltAPKs(dest)
+	if err != nil {
+		ui.Msgf(cfg, ui.LevelError, "%v", err)
+		return false
+	}
+	if len(built) == 0 {
+		ui.Msg(cfg, ui.LevelError, "abuild produced no .apk packages")
+		return false
+	}
+	return runBackendCommand([]string{"apk", "add"}, built, cfg, "apk", "install", f, []string{"--allow-untrusted"})
+}
+
+// findBuiltAPKs lists the .apk files abuild wrote under dest.
+func findBuiltAPKs(dest string) ([]string, error) {
+	var built []string
+	err := filepath.WalkDir(dest, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() && strings.HasSuffix(strings.ToLower(d.Name()), ".apk") {
+			built = append(built, path)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(built)
+	return built, nil
+}
+
+func runBackendCommand(cmdArgs []string, cleanArgs []string, cfg *config.Config, backend, subcmd string, f pack.Flags, extraBeforeOperands []string) bool {
+	sudo := needsSudo(backend)
+
+	// Append backend-native flags for all active alps flags. They are
+	// inserted into fullArgs before the "--" operand separator below.
+	extraFlags := pack.BuildExtraFlagsExt(backend, f)
+
 	fullArgs := make([]string, len(cmdArgs[1:]))
 	copy(fullArgs, cmdArgs[1:])
 	// Backend-native flags implementing alps meta-flags stay before the
@@ -252,10 +458,15 @@ func runWithBackendFlagsExt(cmdArgs []string, args []string, cfg *config.Config,
 	// so a dash-prefixed value can never be parsed as an option of a
 	// (frequently sudo-elevated) package-manager invocation.
 	fullArgs = append(fullArgs, extraFlags...)
+	fullArgs = append(fullArgs, extraBeforeOperands...)
 	fullArgs = append(fullArgs, "--")
 	fullArgs = append(fullArgs, cleanArgs...)
 
-	display := fmtCmd(cmdArgs, cleanArgs)
+	displayArgs := cleanArgs
+	if len(extraBeforeOperands) > 0 {
+		displayArgs = append(append([]string{}, extraBeforeOperands...), cleanArgs...)
+	}
+	display := fmtCmd(cmdArgs, displayArgs)
 	if f.DryRun {
 		fmt.Println()
 	}
@@ -462,21 +673,47 @@ func runPacmanWithAURFallback(args []string, dryRun bool, cfg *config.Config) {
 		}
 		fmt.Println()
 	}
-	ui.Msgf(cfg, ui.LevelInfo, "install %s(pacman -S %s)%s",
-		cfg.Style.ColorDim,
-		strings.Join(pkgs, " "),
-		cfg.Style.ColorReset)
-	fmt.Println()
 
+	var pkgbuildDirs []string
 	var filePkgs []string
 	var namePkgs []string
 	for _, p := range pkgs {
+		if dir, ok := localPKGBUILDDir(p); ok {
+			pkgbuildDirs = append(pkgbuildDirs, dir)
+			continue
+		}
 		if isFilePath(p) {
-			filePkgs = append(filePkgs, p)
-		} else {
-			namePkgs = append(namePkgs, p)
+			filePkgs = append(filePkgs, normalizeLocalFile(p))
+			continue
+		}
+		namePkgs = append(namePkgs, p)
+	}
+
+	for _, p := range filePkgs {
+		info, err := os.Stat(p)
+		if err != nil {
+			ui.Msgf(cfg, ui.LevelError, "package file not found: %s", p)
+			return
+		}
+		if info.IsDir() {
+			ui.Msgf(cfg, ui.LevelError, "not a package file: %s", p)
+			return
 		}
 	}
+
+	if len(pkgbuildDirs) > 0 {
+		ui.Msgf(cfg, ui.LevelInfo, "build local PKGBUILD %s%s%s",
+			cfg.Style.ColorDim, strings.Join(pkgbuildDirs, " "), cfg.Style.ColorReset)
+	}
+	if len(filePkgs) > 0 {
+		ui.Msgf(cfg, ui.LevelInfo, "install %s(pacman -U %s)%s",
+			cfg.Style.ColorDim, strings.Join(filePkgs, " "), cfg.Style.ColorReset)
+	}
+	if len(namePkgs) > 0 {
+		ui.Msgf(cfg, ui.LevelInfo, "install %s(pacman -S %s)%s",
+			cfg.Style.ColorDim, strings.Join(namePkgs, " "), cfg.Style.ColorReset)
+	}
+	fmt.Println()
 
 	var notFound []string
 	if len(namePkgs) > 0 {
@@ -495,7 +732,7 @@ func runPacmanWithAURFallback(args []string, dryRun bool, cfg *config.Config) {
 		notFoundSet[p] = true
 	}
 
-	repoPkgs := append([]string{}, filePkgs...)
+	var repoPkgs []string
 	for _, p := range namePkgs {
 		if !notFoundSet[p] {
 			repoPkgs = append(repoPkgs, p)
@@ -504,6 +741,19 @@ func runPacmanWithAURFallback(args []string, dryRun bool, cfg *config.Config) {
 
 	if len(repoPkgs) > 0 {
 		pacmanInstallRepoPkgs(repoPkgs, dryRun, noConfirm, flags.Force, cfg)
+	}
+	if len(filePkgs) > 0 {
+		pacmanInstallFilePkgs(filePkgs, dryRun, noConfirm, flags.Force, cfg)
+	}
+	for _, dir := range pkgbuildDirs {
+		if dryRun {
+			ui.Msgf(cfg, ui.LevelWarn, "DRY-RUN: would build local PKGBUILD in %s", dir)
+			continue
+		}
+		if err := aur.BuildLocal(dir, false); err != nil {
+			ui.Msgf(cfg, ui.LevelError, "%v", err)
+			return
+		}
 	}
 
 	if len(notFound) > 0 {
@@ -514,13 +764,21 @@ func runPacmanWithAURFallback(args []string, dryRun bool, cfg *config.Config) {
 }
 
 func pacmanInstallRepoPkgs(repoPkgs []string, dryRun, noConfirm, force bool, cfg *config.Config) {
+	pacmanInstallTargets("-S", repoPkgs, dryRun, noConfirm, force, cfg)
+}
+
+func pacmanInstallFilePkgs(filePkgs []string, dryRun, noConfirm, force bool, cfg *config.Config) {
+	pacmanInstallTargets("-U", filePkgs, dryRun, noConfirm, force, cfg)
+}
+
+func pacmanInstallTargets(mode string, targets []string, dryRun, noConfirm, force bool, cfg *config.Config) {
 	if !dryRun {
 		if err := ensureSudo(); err != nil {
 			ui.Msg(cfg, ui.LevelError, "sudo authentication failed")
 			return
 		}
 	}
-	pacmanArgs := []string{"-S"}
+	pacmanArgs := []string{mode}
 
 	// Build extra flags using the flag pipeline
 	flags := pack.Flags{NoConfirm: noConfirm, Force: force}
@@ -539,7 +797,7 @@ func pacmanInstallRepoPkgs(repoPkgs []string, dryRun, noConfirm, force bool, cfg
 	// value can never be parsed as an option of the (sudo-elevated) pacman
 	// invocation. This mirrors the separator in runWithBackendFlagsExt.
 	pacmanArgs = append(pacmanArgs, "--")
-	pacmanArgs = append(pacmanArgs, repoPkgs...)
+	pacmanArgs = append(pacmanArgs, targets...)
 
 	var cmd *exec.Cmd
 	var err error
@@ -567,13 +825,60 @@ func pacmanInstallRepoPkgs(repoPkgs []string, dryRun, noConfirm, force bool, cfg
 }
 
 func isFilePath(s string) bool {
-	return strings.HasPrefix(s, "./") ||
-		strings.HasPrefix(s, "/") ||
-		strings.HasSuffix(s, ".pkg.tar.zst") ||
-		strings.HasSuffix(s, ".pkg.tar.xz") ||
-		strings.HasSuffix(s, ".deb") ||
-		strings.HasSuffix(s, ".rpm") ||
-		strings.HasSuffix(s, ".apk")
+	if strings.Contains(s, "://") {
+		return false
+	}
+	if strings.HasPrefix(s, "./") || strings.HasPrefix(s, "/") || strings.HasPrefix(s, "../") {
+		return true
+	}
+	lower := strings.ToLower(s)
+	return strings.HasSuffix(lower, ".pkg.tar.zst") ||
+		strings.HasSuffix(lower, ".pkg.tar.xz") ||
+		strings.HasSuffix(lower, ".pkg.tar.gz") ||
+		strings.HasSuffix(lower, ".deb") ||
+		strings.HasSuffix(lower, ".rpm") ||
+		strings.HasSuffix(lower, ".apk")
+}
+
+// normalizeLocalFile adds a ./ prefix when a local package file has no path
+// separator. apt and similar tools treat a bare file name as a package name.
+func normalizeLocalFile(s string) string {
+	if strings.Contains(s, "://") || strings.HasPrefix(s, "/") || strings.HasPrefix(s, "./") || strings.HasPrefix(s, "../") {
+		return s
+	}
+	return "./" + s
+}
+
+// localPKGBUILDDir reports whether arg is a local PKGBUILD file or a directory
+// that contains one. It returns the directory to build from.
+func localPKGBUILDDir(arg string) (string, bool) {
+	return localBuildFileDir(arg, "PKGBUILD")
+}
+
+// localAPKBUILDDir reports whether arg is a local APKBUILD file or a directory
+// that contains one. It returns the directory to build from.
+func localAPKBUILDDir(arg string) (string, bool) {
+	return localBuildFileDir(arg, "APKBUILD")
+}
+
+func localBuildFileDir(arg, filename string) (string, bool) {
+	if filepath.Base(arg) == filename {
+		if info, err := os.Stat(arg); err == nil && info.Mode().IsRegular() {
+			return filepath.Dir(arg), true
+		}
+	}
+	// Only an explicit path can name a build directory. A bare word stays
+	// a package name, so a same-named directory in cwd cannot hijack it.
+	if !strings.ContainsAny(arg, `/\`) && arg != "." && arg != ".." {
+		return "", false
+	}
+	if info, err := os.Stat(arg); err == nil && info.IsDir() {
+		buildFile := filepath.Join(arg, filename)
+		if fi, err := os.Stat(buildFile); err == nil && fi.Mode().IsRegular() {
+			return arg, true
+		}
+	}
+	return "", false
 }
 
 func parseNotFound(stderr string) []string {
@@ -1237,7 +1542,7 @@ func runAptWithSnapFallback(args []string, dryRun bool, cfg *config.Config) {
 	var repoPkgs []string
 	for _, pkg := range pkgs {
 		if isFilePath(pkg) {
-			repoPkgs = append(repoPkgs, pkg)
+			repoPkgs = append(repoPkgs, normalizeLocalFile(pkg))
 			continue
 		}
 		chkCmd := "apt-cache"

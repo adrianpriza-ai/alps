@@ -278,6 +278,10 @@ complete -c alps -n 'set -l t (commandline -poc); contains -- "$t[2]" winget wg;
 complete -c alps -n 'set -l t (commandline -poc); contains -- "$t[2]" install ins search se; and test (count $t) -eq 2' \
     -a "(%s)" -d 'package'
 
+# top-level install → local package files or PKGBUILD/APKBUILD directories
+complete -c alps -n 'set -l t (commandline -poc); contains -- "$t[2]" install ins; and test (count $t) -eq 2' \
+    -a "(__fish_complete_path)" -d 'local package or build directory'
+
 # top-level remove/purge → installed packages
 complete -c alps -n 'set -l t (commandline -poc); contains -- "$t[2]" remove rm purge pu; and test (count $t) -eq 2' \
     -a "(%s)" -d 'installed package'
@@ -336,7 +340,11 @@ _alps_completions() {
     fi
 
     case "${words[1]}" in
-        install|ins|i|search|se)
+        install|ins|i)
+            _alps_from_cmd "$cur" "%s"
+            COMPREPLY+=($(compgen -f -- "$cur"))
+            ;;
+        search|se)
             _alps_from_cmd "$cur" "%s"
             ;;
         remove|rm|purge|pu)
@@ -369,7 +377,7 @@ _alps_completions() {
                 remove|update|upgrade)
                     _alps_from_cmd "$cur" "%s"
                     ;;
-                build-local)
+                build-local|bl)
                     COMPREPLY=($(compgen -d -- "$cur"))
                     ;;
                 fetch-abs|orphans)
@@ -405,7 +413,7 @@ _alps_completions() {
 
 complete -F _alps_completions alps
 `, cmdList,
-		pkgList, installedList,
+		pkgList, pkgList, installedList,
 		morePkgs, moreInstalled,
 		subcmds["repo"],
 		pkgList, aurNames, aurNames,
@@ -454,7 +462,13 @@ _alps() {
             ;;
         args)
             case ${words[2]} in
-                install|ins|i|search|se)
+                install|ins|i)
+                    local pkgs
+                    pkgs=(${(f)"$(%s)"})
+                    _describe 'package' pkgs
+                    _path_files
+                    ;;
+                search|se)
                     local pkgs
                     pkgs=(${(f)"$(%s)"})
                     _describe 'package' pkgs
@@ -508,7 +522,7 @@ _alps() {
                             aurinst=(${(f)"$(%s)"})
                             _describe 'AUR installed package' aurinst
                             ;;
-                        build-local)
+                        build-local|bl)
                             _path_files -/
                             ;;
                         fetch-abs|orphans)
@@ -554,7 +568,7 @@ _alps() {
 
 _alps
 `, strings.Join(cmdList, "\n                "),
-		pkgList, installedList,
+		pkgList, pkgList, installedList,
 		morePkgs, moreInstalled,
 		subcmds["repo"],
 		pkgList, aurNames, aurNames,

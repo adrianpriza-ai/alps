@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -9,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/adrianpriza-ai/alps/config"
+	"github.com/adrianpriza-ai/alps/pack"
 	"github.com/adrianpriza-ai/alps/platform"
 )
 
@@ -111,5 +113,293 @@ func TestRunAptWithSnapFallbackRejectsFlagShapedOperand(t *testing.T) {
 
 	if _, err := os.Stat(argvFile); !os.IsNotExist(err) {
 		t.Errorf("apt was invoked with a flag-shaped operand (argv file: %v)", err)
+	}
+}
+
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	old := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	defer func() {
+		os.Stdout = old
+		r.Close()
+	}()
+	fn()
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	out, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(out)
+}
+
+func TestPacmanInstallFilePkgsUsesDashU(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test helper uses a Unix executable")
+	}
+
+	argvFile := filepath.Join(t.TempDir(), "argv")
+	t.Setenv("ALPS_TEST_ARGV", argvFile)
+
+	stubDir := t.TempDir()
+	writeArgvStub(t, stubDir, "pacman")
+	t.Setenv("PATH", stubDir)
+
+	pkgFile := filepath.Join(t.TempDir(), "foo-1.0-1-x86_64.pkg.tar.zst")
+	if err := os.WriteFile(pkgFile, []byte("package"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	pacmanInstallFilePkgs([]string{pkgFile}, true, true, false, config.Load())
+
+	want := []string{"-U", "--noconfirm", "-p", "--", pkgFile}
+	if got := readArgvStub(t, argvFile); !slices.Equal(got, want) {
+		t.Errorf("pacman argv = %v, want %v", got, want)
+	}
+}
+
+func TestRunPacmanWithAURFallbackLocalFileUsesDashU(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test helper uses a Unix executable")
+	}
+
+	argvFile := filepath.Join(t.TempDir(), "argv")
+	t.Setenv("ALPS_TEST_ARGV", argvFile)
+
+	stubDir := t.TempDir()
+	writeArgvStub(t, stubDir, "pacman")
+	t.Setenv("PATH", stubDir)
+
+	pkgFile := filepath.Join(t.TempDir(), "foo.pkg.tar.zst")
+	if err := os.WriteFile(pkgFile, []byte("package"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	runPacmanWithAURFallback([]string{pkgFile, "-y"}, true, config.Load())
+
+	want := []string{"-U", "--noconfirm", "-p", "--", pkgFile}
+	if got := readArgvStub(t, argvFile); !slices.Equal(got, want) {
+		t.Errorf("pacman argv = %v, want %v", got, want)
+	}
+}
+
+func TestRunAptWithSnapFallbackNormalizesBareDebPath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test helper uses a Unix executable")
+	}
+
+	argvFile := filepath.Join(t.TempDir(), "argv")
+	t.Setenv("ALPS_TEST_ARGV", argvFile)
+
+	stubDir := t.TempDir()
+	writeArgvStub(t, stubDir, "apt")
+	t.Setenv("PATH", stubDir)
+
+	runAptWithSnapFallback([]string{"foo.deb", "-n"}, true, config.Load())
+
+	want := []string{"install", "--dry-run", "--", "./foo.deb"}
+	if got := readArgvStub(t, argvFile); !slices.Equal(got, want) {
+		t.Errorf("apt argv = %v, want %v", got, want)
+	}
+}
+
+func TestInstallLocalFilesUseBackendFileFlags(t *testing.T) {
+	cfg := config.Load()
+
+	apkFile := filepath.Join(t.TempDir(), "foo.apk")
+	apkOut := captureStdout(t, func() {
+		runWithBackendFlagsExt([]string{"apk", "add"}, []string{apkFile}, cfg, "apk", "install", pack.Flags{DryRun: true})
+	})
+	if !strings.Contains(apkOut, "DRY-RUN: [priv] apk add --allow-untrusted -- "+apkFile) {
+		t.Errorf("apk dry-run output = %q, want local file with --allow-untrusted", apkOut)
+	}
+
+	rpmOut := captureStdout(t, func() {
+		runWithBackendFlagsExt([]string{"dnf", "install"}, []string{"foo.rpm"}, cfg, "dnf", "install", pack.Flags{DryRun: true})
+	})
+	if !strings.Contains(rpmOut, "DRY-RUN: [priv] dnf install -- ./foo.rpm") {
+		t.Errorf("dnf dry-run output = %q, want normalized local RPM path", rpmOut)
+	}
+
+	urlOut := captureStdout(t, func() {
+		runWithBackendFlagsExt([]string{"dnf", "install"}, []string{"https://example.com/foo.rpm"}, cfg, "dnf", "install", pack.Flags{DryRun: true})
+	})
+	if !strings.Contains(urlOut, "DRY-RUN: [priv] dnf install -- https://example.com/foo.rpm") {
+		t.Errorf("dnf dry-run output = %q, want URL left unchanged", urlOut)
+	}
+}
+
+func TestNormalizeLocalFileKeepsURL(t *testing.T) {
+	const url = "https://example.com/foo.rpm"
+	if got := normalizeLocalFile(url); got != url {
+		t.Errorf("normalizeLocalFile(%q) = %q, want unchanged", url, got)
+	}
+	if isFilePath(url) {
+		t.Errorf("isFilePath(%q) = true, want false", url)
+	}
+}
+
+func TestApkLocalAPKBUILDDryRun(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "APKBUILD"), []byte("pkgname=foo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := localAPKBUILDDir(dir); !ok || got != dir {
+		t.Errorf("localAPKBUILDDir(%q) = %q, %v, want %q, true", dir, got, ok, dir)
+	}
+	if got, ok := localAPKBUILDDir(filepath.Join(dir, "APKBUILD")); !ok || got != dir {
+		t.Errorf("localAPKBUILDDir(APKBUILD) = %q, %v, want %q, true", got, ok, dir)
+	}
+
+	t.Chdir(dir)
+	if _, ok := localAPKBUILDDir(filepath.Base(dir)); ok {
+		t.Errorf("localAPKBUILDDir(bare dir name) = true, want false")
+	}
+	if got, ok := localAPKBUILDDir("."); !ok || got != "." {
+		t.Errorf("localAPKBUILDDir(.) = %q, %v, want ., true", got, ok)
+	}
+
+	out := captureStdout(t, func() {
+		runWithBackendFlagsExt([]string{"apk", "add"}, []string{dir}, config.Load(), "apk", "install", pack.Flags{DryRun: true})
+	})
+	if !strings.Contains(out, "DRY-RUN: would build local APKBUILD in "+dir) {
+		t.Errorf("output = %q, want APKBUILD dry-run message", out)
+	}
+	if strings.Contains(out, "-- "+dir) {
+		t.Errorf("output = %q, APKBUILD directory must not be passed to apk", out)
+	}
+}
+
+func TestFindBuiltAPKs(t *testing.T) {
+	dest := t.TempDir()
+	files := map[string]bool{
+		filepath.Join(dest, "main", "x86_64", "foo-1.0-r0.apk"):     true,
+		filepath.Join(dest, "main", "x86_64", "foo-doc-1.0-r0.apk"): true,
+		filepath.Join(dest, "main", "x86_64", "APKINDEX.tar.gz"):    false,
+	}
+	for path := range files {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := findBuiltAPKs(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		filepath.Join(dest, "main", "x86_64", "foo-1.0-r0.apk"),
+		filepath.Join(dest, "main", "x86_64", "foo-doc-1.0-r0.apk"),
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("findBuiltAPKs() = %v, want %v", got, want)
+	}
+}
+
+func TestInvokingUserValidation(t *testing.T) {
+	t.Setenv("SUDO_USER", "-rf")
+	t.Setenv("DOAS_USER", "")
+	if u, _ := invokingUser(); u != "" {
+		t.Errorf("invokingUser() with unsafe SUDO_USER = %q, want empty", u)
+	}
+
+	t.Setenv("SUDO_USER", "alice")
+	if u, viaDoas := invokingUser(); u != "alice" || viaDoas {
+		t.Errorf("invokingUser() = %q, %v, want alice, false", u, viaDoas)
+	}
+
+	t.Setenv("SUDO_USER", "")
+	t.Setenv("DOAS_USER", "bob")
+	if u, viaDoas := invokingUser(); u != "bob" || !viaDoas {
+		t.Errorf("invokingUser() = %q, %v, want bob, true", u, viaDoas)
+	}
+}
+
+func TestAbuildCommandFlags(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test helper uses a Unix executable")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("non-root args path not reachable as root")
+	}
+	cmd, err := abuildCommand("/tmp/pkg", "/tmp/dest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"abuild", "-r", "-P", "/tmp/dest"}
+	if !slices.Equal(cmd.Args, want) {
+		t.Errorf("abuild args = %v, want %v", cmd.Args, want)
+	}
+	if cmd.Dir != "/tmp/pkg" {
+		t.Errorf("abuild dir = %q, want /tmp/pkg", cmd.Dir)
+	}
+}
+
+func TestBuildLocalAPKBUILDReviewShowsContents(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test helper uses a Unix executable")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("abuild command drops privileges as root")
+	}
+	dir := t.TempDir()
+	const marker = "pkgname=review-marker"
+	if err := os.WriteFile(filepath.Join(dir, "APKBUILD"), []byte(marker+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stubDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(stubDir, "abuild"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", stubDir)
+
+	var ok bool
+	out := captureStdout(t, func() {
+		ok = buildLocalAPKBUILD(dir, config.Load(), pack.Flags{})
+	})
+	if ok {
+		t.Error("buildLocalAPKBUILD() = true without a terminal, want cancelled")
+	}
+	if !strings.Contains(out, marker) {
+		t.Errorf("output = %q, want APKBUILD contents before the prompt", out)
+	}
+	if !strings.Contains(out, "Cancelled.") {
+		t.Errorf("output = %q, want Cancelled message", out)
+	}
+}
+
+func TestPacmanWithAURFallbackLocalPKGBUILD(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "PKGBUILD"), []byte("pkgname=foo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := localPKGBUILDDir(dir); !ok || got != dir {
+		t.Errorf("localPKGBUILDDir(%q) = %q, %v, want %q, true", dir, got, ok, dir)
+	}
+	if got, ok := localPKGBUILDDir(filepath.Join(dir, "PKGBUILD")); !ok || got != dir {
+		t.Errorf("localPKGBUILDDir(PKGBUILD) = %q, %v, want %q, true", got, ok, dir)
+	}
+
+	t.Chdir(dir)
+	if _, ok := localPKGBUILDDir(filepath.Base(dir)); ok {
+		t.Errorf("localPKGBUILDDir(bare dir name) = true, want false")
+	}
+	if got, ok := localPKGBUILDDir("."); !ok || got != "." {
+		t.Errorf("localPKGBUILDDir(.) = %q, %v, want ., true", got, ok)
+	}
+
+	out := captureStdout(t, func() {
+		runPacmanWithAURFallback([]string{dir}, true, config.Load())
+	})
+	if !strings.Contains(out, "DRY-RUN: would build local PKGBUILD in "+dir) {
+		t.Errorf("output = %q, want PKGBUILD dry-run message", out)
 	}
 }

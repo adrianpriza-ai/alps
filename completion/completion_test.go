@@ -121,6 +121,30 @@ func TestGeneratedScriptsMatchCliTables(t *testing.T) {
 				}
 			}
 
+			switch shell {
+			case "fish":
+				if !strings.Contains(out, "__fish_complete_path") {
+					t.Error("fish script missing local package path completion for install")
+				}
+				if !strings.Contains(out, "build-local bl") {
+					t.Error("fish script missing bl alias for build-local")
+				}
+			case "bash":
+				if !strings.Contains(out, "compgen -f") {
+					t.Error("bash script missing local package file completion for install")
+				}
+				if !strings.Contains(out, "build-local|bl)") {
+					t.Error("bash script missing bl alias for build-local")
+				}
+			case "zsh":
+				if !strings.Contains(out, "_path_files") {
+					t.Error("zsh script missing local package path completion for install")
+				}
+				if !strings.Contains(out, "build-local|bl)") {
+					t.Error("zsh script missing bl alias for build-local")
+				}
+			}
+
 			if shell == "zsh" {
 				if inlineDescribeList.MatchString(out) {
 					t.Errorf("zsh script passes an inline list to _describe")
