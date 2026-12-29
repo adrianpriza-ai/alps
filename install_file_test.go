@@ -208,6 +208,9 @@ func TestHandleFileInstallArgsSeparatesURLAndPackageName(t *testing.T) {
 }
 
 func TestAndroidAPKInstallDryRun(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "android" {
+		t.Skip("Termux-style Android detection only applies on Linux/Android")
+	}
 	prefix := t.TempDir()
 	t.Setenv("TERMUX_VERSION", "0.119.0")
 	t.Setenv("PREFIX", prefix)
