@@ -5,11 +5,14 @@
 package selfupdate
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -32,16 +35,19 @@ const (
 var (
 	apiURL = "https://api.github.com/repos/" + releaseRepo + "/releases/latest"
 
-	// executablePath, probeCmd and lookPath are variables so tests can
-	// substitute them.
+	// executablePath, queryCmd, lookPath, termuxDetected and runCompletion
+	// are variables so tests can substitute them.
 	executablePath = os.Executable
-	probeCmd       = func(name string, args ...string) bool {
+	queryCmd       = func(name string, args ...string) (string, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		return exec.CommandContext(ctx, name, args...).Run() == nil
+		out, err := exec.CommandContext(ctx, name, args...).Output()
+		return string(out), err
 	}
-	lookPath   = exec.LookPath
-	httpClient = &http.Client{
+	lookPath       = exec.LookPath
+	termuxDetected = isTermux
+	runCompletion  = generateCompletion
+	httpClient     = &http.Client{
 		Timeout: 10 * time.Minute,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
@@ -145,19 +151,47 @@ func AssetName(goos, goarch string) (string, error) {
 	return "", fmt.Errorf("no prebuilt binary for %s/%s", goos, goarch)
 }
 
-// PackageManager returns the package manager that owns the running alps
-// binary (for example "apt", "pacman", "dnf", "apk", "Homebrew", "snap",
-// "flatpak") and a command to update alps with it. ok is false when no
-// supported package manager owns the binary.
-func PackageManager() (manager, updateCmd string, ok bool) {
-	exe, err := executablePath()
-	if err != nil {
-		return "", "", false
-	}
-	return packageManager(exe)
+// InstallKind describes how the running alps binary was installed.
+type InstallKind int
+
+const (
+	// InstallManual is a direct binary install with no package manager owner.
+	InstallManual InstallKind = iota
+	// InstallManager is a package managed by a package manager with a remote
+	// repository. The manager updates the whole package, including its files.
+	InstallManager
+	// InstallLocalPackage is a pacman or apk package built from the project's
+	// PKGBUILD/APKBUILD. The package is rebuilt for the new release.
+	InstallLocalPackage
+)
+
+// Install describes the detected installation of the running binary.
+type Install struct {
+	Kind    InstallKind
+	Manager string
+	Package string
+	// Steps are the commands that update the package. They are empty when
+	// the package manager has no update path (for example a bare rpm).
+	Steps   [][]string
+	UseSudo bool
 }
 
-func packageManager(exe string) (manager, updateCmd string, ok bool) {
+var safePkgNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9+._-]*$`)
+
+func validPkgName(s string) bool {
+	return s != "" && len(s) <= 128 && safePkgNameRe.MatchString(s)
+}
+
+// Detect returns how the running alps binary was installed.
+func Detect() Install {
+	exe, err := executablePath()
+	if err != nil {
+		return Install{Kind: InstallManual}
+	}
+	return detectInstall(exe)
+}
+
+func detectInstall(exe string) Install {
 	paths := []string{exe}
 	if resolved, err := filepath.EvalSymlinks(exe); err == nil && resolved != exe {
 		paths = append(paths, resolved)
@@ -165,48 +199,135 @@ func packageManager(exe string) (manager, updateCmd string, ok bool) {
 	for _, p := range paths {
 		switch {
 		case strings.HasPrefix(p, "/snap/") || strings.HasPrefix(p, "/var/lib/snapd/"):
-			return "snap", "sudo snap refresh alps", true
+			return managerInstall("snap", "alps", [][]string{{"snap", "refresh", "alps"}}, true)
 		case strings.HasPrefix(p, "/var/lib/flatpak/") || strings.HasPrefix(p, "/app/"):
-			return "flatpak", "flatpak update", true
+			return managerInstall("flatpak", "alps", [][]string{{"flatpak", "update"}}, false)
 		case strings.Contains(p, "/Cellar/") || strings.Contains(p, "/homebrew/"):
-			return "Homebrew", "brew upgrade alps", true
+			return managerInstall("Homebrew", "alps", [][]string{{"brew", "upgrade", "alps"}}, false)
 		}
 	}
 
 	for _, p := range paths {
-		if probeCmd("dpkg", "-S", p) {
-			if isTermux() {
-				return "pkg (Termux)", "pkg install alps", true
+		if owner, ok := dpkgOwner(p); ok {
+			if termuxDetected() {
+				return managerInstall("pkg (Termux)", owner, aptSteps(owner), false)
 			}
-			return "apt", "sudo apt update && sudo apt install --only-upgrade alps", true
+			return managerInstall("apt", owner, aptSteps(owner), true)
 		}
-		if probeCmd("pacman", "-Qo", p) {
-			return "pacman", "sudo pacman -Syu alps", true
+		if owner, ok := pacmanOwner(p); ok {
+			return Install{Kind: InstallLocalPackage, Manager: "pacman", Package: owner}
 		}
-		if probeCmd("rpm", "-qf", p) {
-			return rpmManager()
+		if owner, ok := rpmOwner(p); ok {
+			for _, c := range []struct {
+				bin  string
+				argv []string
+			}{
+				{"dnf", []string{"dnf", "upgrade", "-y", owner}},
+				{"zypper", []string{"zypper", "--non-interactive", "update", owner}},
+				{"yum", []string{"yum", "update", "-y", owner}},
+			} {
+				if _, err := lookPath(c.bin); err == nil {
+					return managerInstall(c.bin, owner, [][]string{c.argv}, true)
+				}
+			}
+			return Install{Kind: InstallManager, Manager: "rpm", Package: owner}
 		}
-		if probeCmd("apk", "info", "--who-owns", p) {
-			return "apk", "sudo apk upgrade alps", true
+		if owner, ok := apkOwner(p); ok {
+			return Install{Kind: InstallLocalPackage, Manager: "apk", Package: owner}
 		}
 	}
-	return "", "", false
+	return Install{Kind: InstallManual}
 }
 
-// rpmManager names the higher-level manager in front of rpm when one is
-// installed. Without one it returns an empty update command so the caller
-// can tell the user to use their system package manager.
-func rpmManager() (manager, updateCmd string, ok bool) {
-	for _, c := range []struct{ bin, update string }{
-		{"dnf", "sudo dnf upgrade alps"},
-		{"zypper", "sudo zypper update alps"},
-		{"yum", "sudo yum update alps"},
-	} {
-		if _, err := lookPath(c.bin); err == nil {
-			return c.bin, c.update, true
+func managerInstall(manager, pkg string, steps [][]string, sudo bool) Install {
+	return Install{Kind: InstallManager, Manager: manager, Package: pkg, Steps: steps, UseSudo: sudo}
+}
+
+func aptSteps(pkg string) [][]string {
+	return [][]string{
+		{"apt-get", "update"},
+		{"apt-get", "install", "-y", "--only-upgrade", pkg},
+	}
+}
+
+// dpkgOwner returns the dpkg package that owns path.
+func dpkgOwner(p string) (string, bool) {
+	out, err := queryCmd("dpkg", "-S", p)
+	if err != nil {
+		return "", false
+	}
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		i := strings.Index(line, ": ")
+		if i <= 0 {
+			continue
+		}
+		name := strings.TrimSpace(line[:i])
+		if validPkgName(name) {
+			return name, true
 		}
 	}
-	return "rpm", "", true
+	return "", false
+}
+
+// pacmanOwner returns the pacman package that owns path.
+func pacmanOwner(p string) (string, bool) {
+	out, err := queryCmd("pacman", "-Qo", p)
+	if err != nil {
+		return "", false
+	}
+	const marker = " is owned by "
+	for _, line := range strings.Split(out, "\n") {
+		i := strings.Index(line, marker)
+		if i < 0 {
+			continue
+		}
+		name := strings.SplitN(strings.TrimSpace(line[i+len(marker):]), " ", 2)[0]
+		if validPkgName(name) {
+			return name, true
+		}
+	}
+	return "", false
+}
+
+// rpmOwner returns the rpm package that owns path.
+func rpmOwner(p string) (string, bool) {
+	out, err := queryCmd("rpm", "-qf", "--qf", "%{NAME}", p)
+	if err != nil {
+		return "", false
+	}
+	name := strings.TrimSpace(strings.SplitN(out, "\n", 2)[0])
+	if validPkgName(name) {
+		return name, true
+	}
+	return "", false
+}
+
+// apkOwner returns the apk package that owns path.
+func apkOwner(p string) (string, bool) {
+	out, err := queryCmd("apk", "info", "--who-owns", p)
+	if err != nil {
+		return "", false
+	}
+	const marker = " is owned by "
+	for _, line := range strings.Split(out, "\n") {
+		i := strings.Index(line, marker)
+		if i < 0 {
+			continue
+		}
+		rest := strings.TrimSpace(line[i+len(marker):])
+		// Output is name-version-rN.
+		if j := strings.LastIndex(rest, "-r"); j > 0 {
+			rest = rest[:j]
+		}
+		if j := strings.LastIndex(rest, "-"); j > 0 {
+			rest = rest[:j]
+		}
+		if validPkgName(rest) {
+			return rest, true
+		}
+	}
+	return "", false
 }
 
 // ParseChecksum returns the SHA-256 hex digest listed for filename in a
@@ -567,5 +688,685 @@ func stageAndRename(src, dir, exe string) error {
 		return err
 	}
 	cleanup = false
+	return nil
+}
+
+const (
+	siteURL            = "https://alps-project.pages.dev"
+	maxBuildFileBytes  = 1 << 20
+	maxCompletionBytes = 1 << 20
+)
+
+var buildFileSources = map[string][]string{
+	"pacman": {
+		siteURL + "/PKGBUILD",
+		"https://raw.githubusercontent.com/adrianpriza-ai/alps/pages/PKGBUILD",
+	},
+	"apk": {
+		siteURL + "/APKBUILD",
+		"https://raw.githubusercontent.com/adrianpriza-ai/alps/pages/APKBUILD",
+	},
+}
+
+// FetchBuildFile downloads and verifies the package build file for u, writes
+// it to a new temporary directory, and returns that directory. The caller must
+// remove the directory.
+func FetchBuildFile(u *Update, manager string) (string, error) {
+	if u == nil {
+		return "", fmt.Errorf("no update information")
+	}
+	if !u.checksumOK || u.Checksum == "" {
+		return "", fmt.Errorf("no checksum recorded for %s", u.AssetName)
+	}
+	urls, ok := buildFileSources[manager]
+	if !ok {
+		return "", fmt.Errorf("no package build support for %s", manager)
+	}
+	var data []byte
+	var lastErr error
+	for _, rawURL := range urls {
+		b, err := fetchBytes(rawURL, maxBuildFileBytes)
+		if err == nil {
+			data = b
+			break
+		}
+		lastErr = err
+	}
+	if data == nil {
+		return "", fmt.Errorf("could not download %s build file: %w", manager, lastErr)
+	}
+
+	name := "PKGBUILD"
+	switch manager {
+	case "pacman":
+		if err := validatePKGBUILD(data, u); err != nil {
+			return "", err
+		}
+	case "apk":
+		name = "APKBUILD"
+		sha512Hex, err := verifyAssetSHA512(u)
+		if err != nil {
+			return "", err
+		}
+		if err := validateAPKBUILD(data, u, sha512Hex); err != nil {
+			return "", err
+		}
+	default:
+		return "", fmt.Errorf("no package build support for %s", manager)
+	}
+
+	dir, err := os.MkdirTemp("", "alps-selfupdate-"+manager+"-*")
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(filepath.Join(dir, name), data, 0o644); err != nil {
+		os.RemoveAll(dir)
+		return "", err
+	}
+	return dir, nil
+}
+
+// verifyAssetSHA512 downloads the release asset, checks its SHA-256 against
+// the value from SHA256SUMS, and returns its SHA-512 hex digest.
+func verifyAssetSHA512(u *Update) (string, error) {
+	tmp, err := os.CreateTemp("", "alps-selfupdate-verify-*")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmp.Name()
+	tmp.Close()
+	defer os.Remove(tmpPath)
+	got, err := downloadFile(u.AssetURL, tmpPath)
+	if err != nil {
+		return "", fmt.Errorf("download failed: %w", err)
+	}
+	if subtle.ConstantTimeCompare([]byte(got), []byte(u.Checksum)) != 1 {
+		return "", fmt.Errorf("checksum mismatch for %s: got %s, want %s", u.AssetName, got, u.Checksum)
+	}
+	f, err := os.Open(tmpPath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha512.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func archNames(goarch string) (bin, pacArch, apkArch string, ok bool) {
+	switch goarch {
+	case "amd64":
+		return "amd64", "x86_64", "x86_64", true
+	case "arm64":
+		return "arm64", "aarch64", "aarch64", true
+	case "arm":
+		return "armv7", "armv7h", "armv7", true
+	}
+	return "", "", "", false
+}
+
+func expandShellVars(s string, vars map[string]string) string {
+	for k, v := range vars {
+		s = strings.ReplaceAll(s, "${"+k+"}", v)
+		s = strings.ReplaceAll(s, "$"+k, v)
+	}
+	return s
+}
+
+func stripShellComment(line string) string {
+	var quote byte
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			quote = c
+		case '#':
+			if i == 0 || line[i-1] == ' ' || line[i-1] == '\t' {
+				return line[:i]
+			}
+		}
+	}
+	return line
+}
+
+func shellVar(data []byte, name string) string {
+	prefix := name + "="
+	for _, raw := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(raw)
+		if !strings.HasPrefix(line, prefix) {
+			continue
+		}
+		v := strings.TrimSpace(stripShellComment(line[len(prefix):]))
+		if len(v) >= 2 && (v[0] == '"' || v[0] == '\'') && v[len(v)-1] == v[0] {
+			v = v[1 : len(v)-1]
+		}
+		return v
+	}
+	return ""
+}
+
+func splitShellWords(s string) []string {
+	var words []string
+	var cur strings.Builder
+	var quote rune
+	flush := func() {
+		if cur.Len() > 0 {
+			words = append(words, cur.String())
+			cur.Reset()
+		}
+	}
+	for _, r := range s {
+		switch {
+		case quote != 0:
+			if r == quote {
+				quote = 0
+			} else {
+				cur.WriteRune(r)
+			}
+		case r == '\'' || r == '"':
+			quote = r
+		case r == ' ' || r == '\t' || r == '\n' || r == '\r':
+			flush()
+		default:
+			cur.WriteRune(r)
+		}
+	}
+	flush()
+	return words
+}
+
+// shellArray reads a shell array assignment such as name=( ... ).
+func shellArray(data []byte, name string) []string {
+	lines := strings.Split(string(data), "\n")
+	start := -1
+	for i, raw := range lines {
+		t := strings.TrimSpace(raw)
+		if strings.HasPrefix(t, name+"=(") {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		return nil
+	}
+	var b strings.Builder
+	for i := start; i < len(lines); i++ {
+		line := stripShellComment(lines[i])
+		if i == start {
+			line = line[strings.Index(line, "=(")+2:]
+		}
+		if j := strings.Index(line, ")"); j >= 0 {
+			b.WriteString(line[:j])
+			break
+		}
+		b.WriteString(line)
+		b.WriteString(" ")
+	}
+	return splitShellWords(b.String())
+}
+
+// shellMultilineVar reads a double-quoted shell value that may span lines.
+func shellMultilineVar(block []byte, name string) string {
+	lines := strings.Split(string(block), "\n")
+	prefix := name + "=\""
+	for i, raw := range lines {
+		t := strings.TrimSpace(raw)
+		if !strings.HasPrefix(t, prefix) {
+			continue
+		}
+		rest := t[len(prefix):]
+		if j := strings.Index(rest, "\""); j >= 0 {
+			return rest[:j]
+		}
+		var b strings.Builder
+		b.WriteString(rest)
+		b.WriteString("\n")
+		for j := i + 1; j < len(lines); j++ {
+			line := lines[j]
+			if k := strings.Index(line, "\""); k >= 0 {
+				b.WriteString(line[:k])
+				return b.String()
+			}
+			b.WriteString(line)
+			b.WriteString("\n")
+		}
+		return b.String()
+	}
+	return ""
+}
+
+func splitSource(entry string) (name, rawURL string) {
+	if i := strings.Index(entry, "::"); i >= 0 {
+		return entry[:i], entry[i+2:]
+	}
+	if j := strings.LastIndex(entry, "/"); j >= 0 {
+		return entry[j+1:], entry
+	}
+	return entry, entry
+}
+
+// validatePKGBUILD checks that the PKGBUILD is for this release and platform
+// and fetches the verified binary with the checksum from SHA256SUMS.
+func validatePKGBUILD(data []byte, u *Update) error {
+	binArch, pacArch, _, ok := archNames(runtime.GOARCH)
+	if !ok {
+		return fmt.Errorf("unsupported architecture %s", runtime.GOARCH)
+	}
+	version := strings.TrimPrefix(u.Latest, "v")
+	if got := shellVar(data, "pkgname"); got != "alps-pm" {
+		return fmt.Errorf("PKGBUILD has unexpected package name %q", got)
+	}
+	if got := shellVar(data, "pkgver"); got != version {
+		return fmt.Errorf("PKGBUILD version %q does not match release %s", got, u.Latest)
+	}
+	asset := "alps-linux-" + binArch
+	if u.AssetName != asset {
+		return fmt.Errorf("release asset %s does not match this architecture", u.AssetName)
+	}
+	sources := shellArray(data, "source_"+pacArch)
+	sums := shellArray(data, "sha256sums_"+pacArch)
+	vars := map[string]string{
+		"url":    "https://github.com/adrianpriza-ai/alps",
+		"pkgver": version,
+	}
+	wantURL := "https://github.com/adrianpriza-ai/alps/releases/download/v" + version + "/" + asset
+	found := -1
+	for i, entry := range sources {
+		name, raw := splitSource(entry)
+		if name != asset {
+			continue
+		}
+		if got := expandShellVars(raw, vars); got != wantURL {
+			return fmt.Errorf("PKGBUILD source URL for %s is %q, want %q", asset, got, wantURL)
+		}
+		found = i
+		break
+	}
+	if found < 0 {
+		return fmt.Errorf("PKGBUILD has no source for %s", asset)
+	}
+	if found >= len(sums) {
+		return fmt.Errorf("PKGBUILD has no checksum for %s", asset)
+	}
+	if !strings.EqualFold(strings.Trim(sums[found], `"'`), u.Checksum) {
+		return fmt.Errorf("PKGBUILD checksum for %s does not match the release SHA256SUMS", asset)
+	}
+	return nil
+}
+
+func apkArchBlock(data []byte, carch string) []byte {
+	lines := strings.Split(string(data), "\n")
+	inCase := false
+	for i, raw := range lines {
+		t := strings.TrimSpace(raw)
+		if !inCase {
+			if t == `case "$CARCH" in` {
+				inCase = true
+			}
+			continue
+		}
+		if t == "esac" {
+			break
+		}
+		if t == carch+")" {
+			start := i + 1
+			for j := start; j < len(lines); j++ {
+				if strings.TrimSpace(lines[j]) == ";;" {
+					return []byte(strings.Join(lines[start:j], "\n"))
+				}
+			}
+			break
+		}
+	}
+	return nil
+}
+
+// validateAPKBUILD checks that the APKBUILD is for this release and platform
+// and lists the verified binary with the matching SHA-512 checksum.
+func validateAPKBUILD(data []byte, u *Update, sha512Hex string) error {
+	binArch, _, apkArch, ok := archNames(runtime.GOARCH)
+	if !ok {
+		return fmt.Errorf("unsupported architecture %s", runtime.GOARCH)
+	}
+	version := strings.TrimPrefix(u.Latest, "v")
+	if got := shellVar(data, "pkgname"); got != "alps-pm" {
+		return fmt.Errorf("APKBUILD has unexpected package name %q", got)
+	}
+	if got := shellVar(data, "pkgver"); got != version {
+		return fmt.Errorf("APKBUILD version %q does not match release %s", got, u.Latest)
+	}
+	asset := "alps-linux-" + binArch
+	if u.AssetName != asset {
+		return fmt.Errorf("release asset %s does not match this architecture", u.AssetName)
+	}
+	wantBase := "https://github.com/adrianpriza-ai/alps/releases/download/v" + version
+	gotBase := strings.TrimRight(expandShellVars(shellVar(data, "_url"), map[string]string{"pkgver": version}), "/")
+	if gotBase != wantBase {
+		return fmt.Errorf("APKBUILD _url is %q, want %q", gotBase, wantBase)
+	}
+	block := apkArchBlock(data, apkArch)
+	if len(block) == 0 {
+		return fmt.Errorf("APKBUILD has no block for %s", apkArch)
+	}
+	sources := strings.Fields(shellMultilineVar(block, "source"))
+	wantURL := wantBase + "/" + asset
+	foundSource := false
+	for _, entry := range sources {
+		name, raw := splitSource(entry)
+		if name != asset {
+			continue
+		}
+		if got := expandShellVars(raw, map[string]string{"_url": wantBase, "pkgver": version}); got != wantURL {
+			return fmt.Errorf("APKBUILD source URL for %s is %q, want %q", asset, got, wantURL)
+		}
+		foundSource = true
+		break
+	}
+	if !foundSource {
+		return fmt.Errorf("APKBUILD has no source for %s", asset)
+	}
+	lines := strings.Split(shellMultilineVar(block, "sha512sums"), "\n")
+	foundSum := false
+	for _, raw := range lines {
+		fields := strings.Fields(raw)
+		if len(fields) >= 2 && strings.TrimPrefix(fields[1], "*") == asset {
+			if !strings.EqualFold(fields[0], sha512Hex) {
+				return fmt.Errorf("APKBUILD sha512 checksum for %s does not match the release binary", asset)
+			}
+			foundSum = true
+			break
+		}
+	}
+	if !foundSum {
+		return fmt.Errorf("APKBUILD has no sha512 checksum for %s", asset)
+	}
+	return nil
+}
+
+// RefreshExtras updates the files that go with a direct binary install: the
+// alps/alps-pm symlink and generated shell completions.
+func RefreshExtras() error {
+	exe, err := executablePath()
+	if err != nil {
+		return fmt.Errorf("cannot find current executable: %w", err)
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	base := filepath.Base(exe)
+	if base != "alps" && base != "alps-pm" {
+		return nil
+	}
+	dir := filepath.Dir(exe)
+	both := base == "alps-pm"
+	if !both {
+		if _, err := os.Lstat(filepath.Join(dir, "alps-pm")); err == nil {
+			both = true
+		}
+	}
+
+	var errs []error
+	if base == "alps-pm" {
+		if _, err := os.Lstat(filepath.Join(dir, "alps")); os.IsNotExist(err) {
+			if err := symlinkPrivileged(filepath.Join(dir, "alps"), "alps-pm"); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+
+	for _, t := range completionTargets(exe) {
+		if _, err := lookPath(t.shell); err != nil {
+			if _, statErr := os.Stat(t.file(completionFileName(t.shell))); statErr != nil {
+				continue
+			}
+		}
+		script, err := runCompletion(exe, t.shell)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("could not generate %s completions: %w", t.shell, err))
+			continue
+		}
+		if err := writeCompletions(t, script, both); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+type compTarget struct {
+	shell string
+	dir   string
+}
+
+func (t compTarget) file(name string) string {
+	return filepath.Join(t.dir, name)
+}
+
+func completionFileName(shell string) string {
+	switch shell {
+	case "bash":
+		return "alps"
+	case "fish":
+		return "alps.fish"
+	case "zsh":
+		return "_alps"
+	}
+	return "alps"
+}
+
+func completionTargets(exe string) []compTarget {
+	home := os.Getenv("HOME")
+	var bashDir, fishDir, zshDir string
+	switch {
+	case runtime.GOOS == "android" && isTermux():
+		prefix := os.Getenv("PREFIX")
+		if prefix == "" {
+			prefix = "/data/data/com.termux/files/usr"
+		}
+		bashDir = filepath.Join(prefix, "share", "bash-completion", "completions")
+		fishDir = filepath.Join(prefix, "share", "fish", "vendor_completions.d")
+		zshDir = filepath.Join(prefix, "share", "zsh", "site-functions")
+	case runtime.GOOS == "darwin" && (strings.HasPrefix(exe, "/usr/local/") || strings.HasPrefix(exe, "/opt/")):
+		bashDir = filepath.Join(home, ".bash_completion.d")
+		fishDir = filepath.Join(home, ".config", "fish", "completions")
+		zshDir = "/usr/local/share/zsh/site-functions"
+	case strings.HasPrefix(exe, "/usr/") || strings.HasPrefix(exe, "/bin/") || strings.HasPrefix(exe, "/sbin/"):
+		bashDir = "/usr/share/bash-completion/completions"
+		fishDir = "/usr/share/fish/vendor_completions.d"
+		zshDir = "/usr/share/zsh/site-functions"
+	default:
+		bashDir = filepath.Join(home, ".local", "share", "bash-completion", "completions")
+		fishDir = filepath.Join(home, ".config", "fish", "completions")
+		zshDir = filepath.Join(home, ".zsh", "completion")
+	}
+	return []compTarget{
+		{"bash", bashDir},
+		{"fish", fishDir},
+		{"zsh", zshDir},
+	}
+}
+
+var (
+	bashCompleteRe = regexp.MustCompile(`(?m)^complete -F _alps_completions alps$`)
+	zshCompdefRe   = regexp.MustCompile(`(?m)^#compdef alps$`)
+)
+
+func writeCompletions(t compTarget, script []byte, both bool) error {
+	switch t.shell {
+	case "bash":
+		out := script
+		if both {
+			out = bashCompleteRe.ReplaceAll(script, []byte("complete -F _alps_completions alps alps-pm"))
+		}
+		if err := writeFilePrivileged(t.file("alps"), out, 0o644); err != nil {
+			return fmt.Errorf("could not write bash completions: %w", err)
+		}
+		if both {
+			if err := symlinkPrivileged(t.file("alps-pm"), "alps"); err != nil {
+				return fmt.Errorf("could not write bash completions: %w", err)
+			}
+		}
+	case "fish":
+		if err := writeFilePrivileged(t.file("alps.fish"), script, 0o644); err != nil {
+			return fmt.Errorf("could not write fish completions: %w", err)
+		}
+		if both {
+			pm := bytes.ReplaceAll(script, []byte("-c alps "), []byte("-c alps-pm "))
+			if err := writeFilePrivileged(t.file("alps-pm.fish"), pm, 0o644); err != nil {
+				return fmt.Errorf("could not write fish completions: %w", err)
+			}
+		}
+	case "zsh":
+		out := script
+		if both {
+			out = zshCompdefRe.ReplaceAll(script, []byte("#compdef alps alps-pm"))
+		}
+		if err := writeFilePrivileged(t.file("_alps"), out, 0o644); err != nil {
+			return fmt.Errorf("could not write zsh completions: %w", err)
+		}
+	}
+	return nil
+}
+
+func writeFilePrivileged(dst string, content []byte, mode os.FileMode) error {
+	dir := filepath.Dir(dst)
+	if err := os.MkdirAll(dir, 0o755); err == nil {
+		tmp, err := os.CreateTemp(dir, ".alps-comp-*")
+		if err == nil {
+			tmpPath := tmp.Name()
+			_, werr := tmp.Write(content)
+			cerr := tmp.Close()
+			if werr == nil && cerr == nil {
+				if err := os.Chmod(tmpPath, mode); err == nil {
+					if err := os.Rename(tmpPath, dst); err == nil {
+						return nil
+					}
+				}
+			}
+			os.Remove(tmpPath)
+		}
+	}
+	tmp, err := os.CreateTemp("", "alps-comp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if _, err := tmp.Write(content); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpPath, mode); err != nil {
+		return err
+	}
+	if err := priv.Ensure(); err != nil {
+		return fmt.Errorf("cannot write %s and no privilege escalation is available: %w", dst, err)
+	}
+	mk, err := priv.Command("mkdir", "-p", dir)
+	if err != nil {
+		return err
+	}
+	if out, err := mk.CombinedOutput(); err != nil {
+		return fmt.Errorf("mkdir %s failed: %w: %s", dir, err, strings.TrimSpace(string(out)))
+	}
+	cmd, err := priv.Command("install", "-m", fmt.Sprintf("%04o", mode.Perm()), tmpPath, dst)
+	if err != nil {
+		return err
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("install %s failed: %w: %s", dst, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func symlinkPrivileged(link, target string) error {
+	if err := os.Remove(link); err == nil || os.IsNotExist(err) {
+		if err := os.Symlink(target, link); err == nil {
+			return nil
+		}
+	}
+	if err := priv.Ensure(); err != nil {
+		return fmt.Errorf("cannot create symlink %s and no privilege escalation is available: %w", link, err)
+	}
+	cmd, err := priv.Command("ln", "-sf", "--", target, link)
+	if err != nil {
+		return err
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("ln %s failed: %w: %s", link, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func generateCompletion(exe, shell string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, "completion", shell)
+	var buf limitedBuffer
+	buf.limit = maxCompletionBytes
+	cmd.Stdout = &buf
+	if err := cmd.Run(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+type limitedBuffer struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if b.buf.Len()+len(p) > b.limit {
+		return 0, fmt.Errorf("completion output exceeds %d bytes", b.limit)
+	}
+	return b.buf.Write(p)
+}
+
+func (b *limitedBuffer) Bytes() []byte { return b.buf.Bytes() }
+
+// InstalledVersion runs the installed binary and returns its version tag.
+func InstalledVersion() (string, error) {
+	exe, err := executablePath()
+	if err != nil {
+		return "", err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, exe, "version").Output()
+	if err != nil {
+		return "", fmt.Errorf("could not run %s version: %w", exe, err)
+	}
+	clean := ansiRe.ReplaceAllString(string(out), "")
+	return versionTokenRe.FindString(clean), nil
+}
+
+var (
+	ansiRe         = regexp.MustCompile(`\x1b\][^\x07]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]`)
+	versionTokenRe = regexp.MustCompile(`v[0-9][0-9A-Za-z.+-]*`)
+)
+
+// VerifyInstalled checks that the installed binary reports at least latest.
+func VerifyInstalled(latest string) error {
+	v, err := InstalledVersion()
+	if err != nil {
+		return err
+	}
+	if v == "" {
+		return fmt.Errorf("could not read the installed alps version; check the update result")
+	}
+	if CompareVersions(latest, v) > 0 {
+		return fmt.Errorf("package manager finished, but installed alps is still %s (expected %s); its repository may not have the new release yet", v, latest)
+	}
 	return nil
 }

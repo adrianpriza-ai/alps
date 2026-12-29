@@ -1492,9 +1492,19 @@ func runMakepkg(dir string, pkgname string, noConfirm bool, arrow, ok string) er
 
 // BuildLocal builds from a local PKGBUILD.
 func BuildLocal(dir string, noConfirm bool) error {
+	return buildLocal(dir, noConfirm, true)
+}
+
+// BuildLocalVerified builds a package from a PKGBUILD whose content and binary
+// checksum were verified by the caller. It does not require git.
+func BuildLocalVerified(dir string) error {
+	return buildLocal(dir, true, false)
+}
+
+func buildLocal(dir string, noConfirm, needGit bool) error {
 	ok, warn, arrow := configSymbols()
 
-	if err := checkRequirements(true, true); err != nil {
+	if err := checkRequirements(needGit, true); err != nil {
 		return err
 	}
 

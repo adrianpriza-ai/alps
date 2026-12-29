@@ -125,7 +125,13 @@ alps self-update --check   # check whether a newer release exists
 alps self-update           # download, verify and replace the binary in place
 ```
 
-`self-update` asks GitHub for the latest release, downloads the asset for your OS and CPU, verifies its SHA-256 against the release `SHA256SUMS` asset, and replaces the running binary. Downloads are HTTPS-only and redirects to plain HTTP are refused. If the install directory is not writable, alps asks for privilege escalation to install the new binary. If alps was installed by a package manager (apt/dpkg, pacman, rpm with dnf/yum/zypper, apk, Termux pkg, Homebrew, snap or flatpak), `self-update` refuses to replace the binary and tells you how to update alps with that package manager. With `--check`, it only checks for an update and prints that guidance.
+`self-update` asks GitHub for the latest release, checks the release `SHA256SUMS` asset, and updates alps in the way it was installed:
+
+- **Package manager installs** (apt/dpkg, Termux pkg, dnf/yum/zypper, Homebrew, snap, flatpak): it runs the package manager update, so the package database, version record and package files stay correct.
+- **pacman and apk installs**: the installer builds the `alps-pm` package from `PKGBUILD` or `APKBUILD`. `self-update` downloads that build file over HTTPS from the official site, checks that its version matches the new release and that its binary checksum matches the release `SHA256SUMS`, then rebuilds and installs the package with `makepkg` or `abuild`. If the build file does not match the release yet, `self-update` stops with an error instead of changing the binary behind the package manager.
+- **Direct binary installs**: it downloads the asset for your OS and CPU, verifies its SHA-256 against `SHA256SUMS`, replaces the running binary, and refreshes the `alps`/`alps-pm` symlink and shell completions for the installed shells.
+
+All downloads are HTTPS-only and redirects to plain HTTP are refused. If a system directory is not writable, alps asks for privilege escalation. With `--check`, it only checks for an update and shows the update path.
 
 ## Global Flags
 
@@ -162,7 +168,7 @@ alps <command> [args]
 | `completion <shell>` | Generate shell completion |
 | `config-show` | Show active config and paths |
 | `aliases` | Show active aliases |
-| `self-update [--check]` | Update the alps binary from the latest GitHub release (HTTPS + SHA-256) |
+| `self-update [--check]` | Update alps (binary, package files, or package manager package) to the latest release |
 | `version` | Show version |
 | `help` | Show help |
 

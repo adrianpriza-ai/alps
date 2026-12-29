@@ -2,6 +2,7 @@ package selfupdate
 
 import (
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -52,80 +53,262 @@ func TestIsTermuxSkippedOnNonTermuxBuild(t *testing.T) {
 	}
 }
 
-func TestPackageManager(t *testing.T) {
+func TestDetectInstall(t *testing.T) {
 	tests := []struct {
-		name, exe string
-		owned     map[string]bool
-		bins      map[string]bool
-		wantMgr   string
-		wantCmd   string
-		wantOK    bool
+		name     string
+		exe      string
+		query    map[string]string
+		bins     map[string]bool
+		termux   bool
+		wantKind InstallKind
+		wantMgr  string
+		wantPkg  string
+		wantStep int
+		wantSudo bool
 	}{
 		{
 			name: "snap path", exe: "/snap/alps/current/bin/alps",
-			wantMgr: "snap", wantCmd: "sudo snap refresh alps", wantOK: true,
+			wantKind: InstallManager, wantMgr: "snap", wantPkg: "alps", wantStep: 1, wantSudo: true,
 		},
 		{
 			name: "flatpak path", exe: "/var/lib/flatpak/app/alps/current/bin/alps",
-			wantMgr: "flatpak", wantCmd: "flatpak update", wantOK: true,
+			wantKind: InstallManager, wantMgr: "flatpak", wantPkg: "alps", wantStep: 1,
 		},
 		{
 			name: "homebrew path", exe: "/opt/homebrew/Cellar/alps/1.2.2/bin/alps",
-			wantMgr: "Homebrew", wantCmd: "brew upgrade alps", wantOK: true,
+			wantKind: InstallManager, wantMgr: "Homebrew", wantPkg: "alps", wantStep: 1,
 		},
 		{
 			name: "apt owned", exe: "/usr/bin/alps",
-			owned:   map[string]bool{"dpkg": true},
-			wantMgr: "apt", wantCmd: "sudo apt update && sudo apt install --only-upgrade alps", wantOK: true,
+			query:    map[string]string{"dpkg -S /usr/bin/alps": "alps: /usr/bin/alps\n"},
+			wantKind: InstallManager, wantMgr: "apt", wantPkg: "alps", wantStep: 2, wantSudo: true,
 		},
 		{
-			name: "pacman owned", exe: "/usr/bin/alps",
-			owned:   map[string]bool{"pacman": true},
-			wantMgr: "pacman", wantCmd: "sudo pacman -Syu alps", wantOK: true,
+			name: "termux dpkg owned", exe: "/data/data/com.termux/files/usr/bin/alps",
+			query:    map[string]string{"dpkg -S /data/data/com.termux/files/usr/bin/alps": "alps: /data/data/com.termux/files/usr/bin/alps\n"},
+			termux:   true,
+			wantKind: InstallManager, wantMgr: "pkg (Termux)", wantPkg: "alps", wantStep: 2,
+		},
+		{
+			name: "pacman owned", exe: "/usr/bin/alps-pm",
+			query:    map[string]string{"pacman -Qo /usr/bin/alps-pm": "/usr/bin/alps-pm is owned by alps-pm 1.2.2-1\n"},
+			wantKind: InstallLocalPackage, wantMgr: "pacman", wantPkg: "alps-pm",
 		},
 		{
 			name: "rpm owned with dnf", exe: "/usr/bin/alps",
-			owned:   map[string]bool{"rpm": true},
-			bins:    map[string]bool{"dnf": true},
-			wantMgr: "dnf", wantCmd: "sudo dnf upgrade alps", wantOK: true,
+			query:    map[string]string{"rpm -qf --qf %{NAME} /usr/bin/alps": "alps\n"},
+			bins:     map[string]bool{"dnf": true},
+			wantKind: InstallManager, wantMgr: "dnf", wantPkg: "alps", wantStep: 1, wantSudo: true,
 		},
 		{
 			name: "rpm owned without helper", exe: "/usr/bin/alps",
-			owned:   map[string]bool{"rpm": true},
-			wantMgr: "rpm", wantOK: true,
+			query:    map[string]string{"rpm -qf --qf %{NAME} /usr/bin/alps": "alps\n"},
+			wantKind: InstallManager, wantMgr: "rpm", wantPkg: "alps",
 		},
 		{
-			name: "apk owned", exe: "/usr/bin/alps",
-			owned:   map[string]bool{"apk": true},
-			wantMgr: "apk", wantCmd: "sudo apk upgrade alps", wantOK: true,
+			name: "apk owned", exe: "/usr/bin/alps-pm",
+			query:    map[string]string{"apk info --who-owns /usr/bin/alps-pm": "/usr/bin/alps-pm is owned by alps-pm-1.2.2-r0\n"},
+			wantKind: InstallLocalPackage, wantMgr: "apk", wantPkg: "alps-pm",
 		},
 		{
 			name: "manual install", exe: "/home/user/bin/alps",
-			wantOK: false,
+			wantKind: InstallManual,
 		},
 	}
-	oldProbe, oldLook := probeCmd, lookPath
-	defer func() { probeCmd, lookPath = oldProbe, oldLook }()
+	oldQuery, oldLook, oldTermux := queryCmd, lookPath, termuxDetected
+	defer func() { queryCmd, lookPath, termuxDetected = oldQuery, oldLook, oldTermux }()
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			probeCmd = func(name string, args ...string) bool { return tt.owned[name] }
+			queryCmd = func(name string, args ...string) (string, error) {
+				if out, ok := tt.query[name+" "+strings.Join(args, " ")]; ok {
+					return out, nil
+				}
+				return "", fmt.Errorf("not owned")
+			}
 			lookPath = func(file string) (string, error) {
 				if tt.bins[file] {
 					return "/usr/bin/" + file, nil
 				}
 				return "", fmt.Errorf("not found")
 			}
-			mgr, cmd, ok := packageManager(tt.exe)
-			if ok != tt.wantOK {
-				t.Fatalf("ok = %v, want %v (mgr=%q)", ok, tt.wantOK, mgr)
+			termuxDetected = func() bool { return tt.termux }
+			inst := detectInstall(tt.exe)
+			if inst.Kind != tt.wantKind {
+				t.Fatalf("Kind = %v, want %v (install=%+v)", inst.Kind, tt.wantKind, inst)
 			}
-			if mgr != tt.wantMgr {
-				t.Errorf("mgr = %q, want %q", mgr, tt.wantMgr)
+			if inst.Manager != tt.wantMgr {
+				t.Errorf("Manager = %q, want %q", inst.Manager, tt.wantMgr)
 			}
-			if cmd != tt.wantCmd {
-				t.Errorf("cmd = %q, want %q", cmd, tt.wantCmd)
+			if inst.Package != tt.wantPkg {
+				t.Errorf("Package = %q, want %q", inst.Package, tt.wantPkg)
+			}
+			if len(inst.Steps) != tt.wantStep {
+				t.Errorf("len(Steps) = %d, want %d", len(inst.Steps), tt.wantStep)
+			}
+			if inst.UseSudo != tt.wantSudo {
+				t.Errorf("UseSudo = %v, want %v", inst.UseSudo, tt.wantSudo)
 			}
 		})
+	}
+}
+
+func TestFetchBuildFile(t *testing.T) {
+	binArch, pacArch, apkArch, ok := archNames(runtime.GOARCH)
+	if !ok {
+		t.Skip("unsupported architecture")
+	}
+	binary := []byte("#!/bin/sh\necho new alps\n")
+	sum256 := sha256.Sum256(binary)
+	sum256Hex := hex.EncodeToString(sum256[:])
+	sum512 := sha512.Sum512(binary)
+	sum512Hex := hex.EncodeToString(sum512[:])
+	asset := "alps-linux-" + binArch
+
+	pkgbuild := fmt.Sprintf(`pkgname=alps-pm
+pkgver=9.9.9
+url="https://github.com/adrianpriza-ai/alps"
+source_%s=(
+  "%s::${url}/releases/download/v${pkgver}/%s"
+  "SHA256SUMS::${url}/releases/download/v${pkgver}/SHA256SUMS"
+)
+sha256sums_%s=('%s'
+                   'deadbeef')
+`, pacArch, asset, asset, pacArch, sum256Hex)
+
+	apkbuild := fmt.Sprintf(`pkgname=alps-pm
+pkgver=9.9.9
+_url="https://github.com/adrianpriza-ai/alps/releases/download/v$pkgver"
+case "$CARCH" in
+%s)
+	_bin_arch="%s"
+	source="%s::$_url/%s
+SHA256SUMS::$_url/SHA256SUMS"
+	sha512sums="
+%s  %s
+deadbeef  SHA256SUMS
+"
+	;;
+esac
+`, apkArch, binArch, asset, asset, sum512Hex, asset)
+
+	badPKGBUILD := strings.Replace(pkgbuild, "pkgver=9.9.9", "pkgver=0.1.0", 1)
+
+	var srv *httptest.Server
+	srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/PKGBUILD":
+			_, _ = w.Write([]byte(pkgbuild))
+		case "/BADPKGBUILD":
+			_, _ = w.Write([]byte(badPKGBUILD))
+		case "/APKBUILD":
+			_, _ = w.Write([]byte(apkbuild))
+		case "/" + asset:
+			_, _ = w.Write(binary)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	oldClient, oldSources := httpClient, buildFileSources
+	httpClient = srv.Client()
+	buildFileSources = map[string][]string{
+		"pacman": {srv.URL + "/PKGBUILD"},
+		"apk":    {srv.URL + "/APKBUILD"},
+	}
+	defer func() { httpClient, buildFileSources = oldClient, oldSources }()
+
+	upd := &Update{
+		Current:    "v1.0.0",
+		Latest:     "v9.9.9",
+		AssetName:  asset,
+		AssetURL:   srv.URL + "/" + asset,
+		Checksum:   sum256Hex,
+		checksumOK: true,
+	}
+
+	dir, err := FetchBuildFile(upd, "pacman")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	got, err := os.ReadFile(filepath.Join(dir, "PKGBUILD"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != pkgbuild {
+		t.Errorf("PKGBUILD content mismatch")
+	}
+
+	dir2, err := FetchBuildFile(upd, "apk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir2)
+	got, err = os.ReadFile(filepath.Join(dir2, "APKBUILD"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != apkbuild {
+		t.Errorf("APKBUILD content mismatch")
+	}
+
+	buildFileSources["pacman"] = []string{srv.URL + "/BADPKGBUILD"}
+	if _, err := FetchBuildFile(upd, "pacman"); err == nil {
+		t.Error("expected version mismatch error")
+	}
+}
+
+func TestRefreshExtras(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := filepath.Join(home, "bin")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(dir, "alps-pm")
+	if err := os.WriteFile(exe, []byte("binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	oldExe, oldLook, oldRun := executablePath, lookPath, runCompletion
+	defer func() { executablePath, lookPath, runCompletion = oldExe, oldLook, oldRun }()
+	executablePath = func() (string, error) { return exe, nil }
+	lookPath = func(file string) (string, error) { return "/usr/bin/" + file, nil }
+	runCompletion = func(exe, shell string) ([]byte, error) {
+		switch shell {
+		case "bash":
+			return []byte("# bash\ncomplete -F _alps_completions alps\n"), nil
+		case "fish":
+			return []byte("complete -c alps -f\n"), nil
+		case "zsh":
+			return []byte("#compdef alps\n_arguments\n"), nil
+		}
+		return nil, fmt.Errorf("bad shell %s", shell)
+	}
+
+	if err := RefreshExtras(); err != nil {
+		t.Fatal(err)
+	}
+	if target, err := os.Readlink(filepath.Join(dir, "alps")); err != nil || target != "alps-pm" {
+		t.Errorf("alps symlink = %q, %v; want alps-pm", target, err)
+	}
+	check := func(rel, want string) {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(home, rel))
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		if !strings.Contains(string(data), want) {
+			t.Errorf("%s does not contain %q: %q", rel, want, data)
+		}
+	}
+	check(".local/share/bash-completion/completions/alps", "complete -F _alps_completions alps alps-pm")
+	check(".config/fish/completions/alps.fish", "-c alps ")
+	check(".config/fish/completions/alps-pm.fish", "-c alps-pm ")
+	check(".zsh/completion/_alps", "#compdef alps alps-pm")
+	if target, err := os.Readlink(filepath.Join(home, ".local/share/bash-completion/completions/alps-pm")); err != nil || target != "alps" {
+		t.Errorf("bash alps-pm symlink = %q, %v; want alps", target, err)
 	}
 }
 

@@ -1199,18 +1199,66 @@ func runSelfUpdate(args []string, cfg *config.Config) {
 	}
 
 	ui.Msgf(cfg, ui.LevelInfo, "Update available: %s -> %s", upd.Current, upd.Latest)
-	if mgr, updateCmd, ok := selfupdate.PackageManager(); ok {
-		ui.Msgf(cfg, ui.LevelWarn, "alps was installed by %s.", mgr)
-		if updateCmd != "" {
-			ui.Msgf(cfg, ui.LevelInfo, "Update alps with: %s", updateCmd)
-		} else {
-			ui.Msgf(cfg, ui.LevelInfo, "Update alps with your system package manager.")
+	install := selfupdate.Detect()
+	switch install.Kind {
+	case selfupdate.InstallManager:
+		if len(install.Steps) == 0 {
+			ui.Msgf(cfg, ui.LevelWarn, "alps was installed by %s.", install.Manager)
+			ui.Msg(cfg, ui.LevelInfo, "Update alps with your system package manager.")
+			return
 		}
-		if !checkOnly {
-			ui.Msgf(cfg, ui.LevelInfo, "self-update does not replace a binary managed by a package manager.")
+		ui.Msgf(cfg, ui.LevelInfo, "alps is managed by %s.", install.Manager)
+		if checkOnly {
+			ui.Msgf(cfg, ui.LevelInfo, "Run 'alps self-update' to update the package with: %s", formatSteps(install.Steps))
+			return
 		}
+		ui.Msg(cfg, ui.LevelInfo, "Updating the package through the package manager...")
+		if err := runUpdateSteps(install); err != nil {
+			ui.Msgf(cfg, ui.LevelError, "self-update failed: %v", err)
+			os.Exit(1)
+		}
+		if err := selfupdate.VerifyInstalled(upd.Latest); err != nil {
+			ui.Msgf(cfg, ui.LevelWarn, "%v", err)
+			os.Exit(1)
+		}
+		ui.Msgf(cfg, ui.LevelOK, "Updated alps (%s package) to %s", install.Manager, upd.Latest)
+		return
+	case selfupdate.InstallLocalPackage:
+		ui.Msgf(cfg, ui.LevelInfo, "alps is installed as the %s package %s.", install.Manager, install.Package)
+		if checkOnly {
+			ui.Msgf(cfg, ui.LevelInfo, "Run 'alps self-update' to rebuild the %s package for %s", install.Manager, upd.Latest)
+			return
+		}
+		if _, err := exec.LookPath(install.Manager); err != nil {
+			ui.Msgf(cfg, ui.LevelError, "self-update failed: %s is needed to rebuild the package", install.Manager)
+			os.Exit(1)
+		}
+		dir, err := selfupdate.FetchBuildFile(upd, install.Manager)
+		if err != nil {
+			ui.Msgf(cfg, ui.LevelError, "self-update failed: %v", err)
+			os.Exit(1)
+		}
+		defer os.RemoveAll(dir)
+		if err := chownBuildDir(dir); err != nil {
+			ui.Msgf(cfg, ui.LevelError, "self-update failed: %v", err)
+			os.Exit(1)
+		}
+		ui.Msgf(cfg, ui.LevelInfo, "Building and installing the %s package for %s...", install.Manager, upd.Latest)
+		switch install.Manager {
+		case "pacman":
+			if err := aur.BuildLocalVerified(dir); err != nil {
+				ui.Msgf(cfg, ui.LevelError, "self-update failed: %v", err)
+				os.Exit(1)
+			}
+		case "apk":
+			if !buildLocalAPKBUILD(dir, cfg, pack.Flags{NoConfirm: true}) {
+				os.Exit(1)
+			}
+		}
+		ui.Msgf(cfg, ui.LevelOK, "Updated alps (%s package) to %s", install.Manager, upd.Latest)
 		return
 	}
+
 	if checkOnly {
 		ui.Msgf(cfg, ui.LevelInfo, "Run 'alps self-update' to install %s", upd.Latest)
 		return
@@ -1221,7 +1269,64 @@ func runSelfUpdate(args []string, cfg *config.Config) {
 		ui.Msgf(cfg, ui.LevelError, "self-update failed: %v", err)
 		os.Exit(1)
 	}
+	if err := selfupdate.RefreshExtras(); err != nil {
+		ui.Msgf(cfg, ui.LevelWarn, "the binary was updated, but some extra files could not be refreshed: %v", err)
+	}
 	ui.Msgf(cfg, ui.LevelOK, "Updated alps to %s", upd.Latest)
+}
+
+func formatSteps(steps [][]string) string {
+	parts := make([]string, 0, len(steps))
+	for _, s := range steps {
+		parts = append(parts, strings.Join(s, " "))
+	}
+	return strings.Join(parts, " && ")
+}
+
+func runUpdateSteps(install selfupdate.Install) error {
+	for _, step := range install.Steps {
+		if len(step) == 0 {
+			continue
+		}
+		var cmd *exec.Cmd
+		var err error
+		if install.UseSudo {
+			if err := priv.Ensure(); err != nil {
+				return fmt.Errorf("privilege escalation failed: %w", err)
+			}
+			cmd, err = priv.Command(step...)
+		} else {
+			cmd = exec.Command(step[0], step[1:]...)
+		}
+		if err != nil {
+			return err
+		}
+		cmd.Stdin = os.Stdin
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("%s failed: %w", strings.Join(step, " "), err)
+		}
+	}
+	return nil
+}
+
+// chownBuildDir gives a temporary build directory to the invoking user when
+// alps runs as root, because makepkg and abuild refuse to run as root.
+func chownBuildDir(dir string) error {
+	if os.Geteuid() != 0 {
+		return nil
+	}
+	u, _ := invokingUser()
+	if u == "" {
+		return nil
+	}
+	return filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		return chownToUser(path, u)
+	})
 }
 
 func runRepo(args []string, cfg *config.Config) {
