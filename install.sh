@@ -1,5 +1,6 @@
 #!/bin/sh
 # Usage: curl -fsSL https://alps-project.pages.dev/install.sh | sh
+#    or: wget -qO- https://alps-project.pages.dev/install.sh | sh
 
 set -e
 
@@ -42,27 +43,46 @@ ok()    { printf "  ${GREEN}${SYM_OK}${RST}  %s\n" "$1"; }
 warn()  { printf "  ${YELLOW}${SYM_WARN}${RST}  %s\n" "$1"; }
 die()   { printf "  ${RED}${SYM_ERR}${RST}  %s\n" "$1" >&2; exit 1; }
 
+is_https_url() {
+    case "$1" in
+        https://*) return 0 ;;
+    esac
+    return 1
+}
+
 http_get() {
     _http_get_url="$1"
+    is_https_url "$_http_get_url" || die "Refusing non-HTTPS URL: $_http_get_url"
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --proto '=https' --proto-redir '=https' "$_http_get_url"
-    elif command -v wget >/dev/null 2>&1; then
-        wget -qO- "$_http_get_url"
-    else
-        die "Neither curl nor wget is installed."
+        curl -fsSL --proto '=https' --proto-redir '=https' "$_http_get_url" && return 0
     fi
+    if command -v wget >/dev/null 2>&1; then
+        wget -qO- --timeout=30 --tries=3 "$_http_get_url" && return 0
+    fi
+    if command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1; then
+        die "Download failed: $_http_get_url"
+    fi
+    die "Neither curl nor wget is installed."
 }
 
 download_file() {
     _download_url="$1"
     _download_dest="$2"
+    is_https_url "$_download_url" || die "Refusing non-HTTPS URL: $_download_url"
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --proto '=https' --proto-redir '=https' "$_download_url" -o "$_download_dest"
-    elif command -v wget >/dev/null 2>&1; then
-        wget -qO "$_download_dest" "$_download_url"
-    else
-        die "Neither curl nor wget is installed."
+        if curl -fsSL --proto '=https' --proto-redir '=https' "$_download_url" -o "$_download_dest"; then
+            return 0
+        fi
+        rm -f "$_download_dest"
     fi
+    if command -v wget >/dev/null 2>&1; then
+        if wget -qO "$_download_dest" --timeout=30 --tries=3 "$_download_url"; then
+            return 0
+        fi
+        rm -f "$_download_dest"
+        die "Download failed: $_download_url"
+    fi
+    die "Neither curl nor wget is installed."
 }
 
 validate_version() {

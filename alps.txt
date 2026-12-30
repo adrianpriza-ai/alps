@@ -98,19 +98,19 @@ alps version             Show version
 Unknown commands → error (NOT passed to backend)
 
 ---
-COMMANDS — REPO (alps-more)
+COMMANDS — MORE (alps-more)
 ---
-alps repo update           Refresh cache from fastest mirror
-alps repo list             List available packages for distro
-alps repo list installed   List installed alps-more packages
-alps repo list remove     List stale packages (no longer in repo)
-alps repo install <pkg>   Validate + install from alps-more
-alps repo install <url>   Install from GitHub/GitLab/Codeberg URL
-alps repo remove <pkg>    Run remove_begin, unmark from installed
-alps repo purge <pkg>     Run remove_begin + purge_begin
-alps repo search <query>  Search by name/desc (case-insensitive)
-alps repo upgrade [pkg]   Upgrade one or all installed
-alps repo clean            Remove build cache
+alps more update           Refresh cache from fastest mirror
+alps more list             List available packages for distro
+alps more list installed   List installed alps-more packages
+alps more list remove     List stale packages (no longer in repo)
+alps more install <pkg>   Validate + install from alps-more
+alps more install <url>   Install from GitHub/GitLab/Codeberg URL
+alps more remove <pkg>    Run remove_begin, unmark from installed
+alps more purge <pkg>     Run remove_begin + purge_begin
+alps more search <query>  Search by name/desc (case-insensitive)
+alps more upgrade [pkg]   Upgrade one or all installed
+alps more clean            Remove build cache
 
 remove  → runs remove_begin only
 purge   → runs remove_begin then purge_begin (also deletes config/data)
