@@ -83,8 +83,7 @@ func TestRunAptWithSnapFallbackPinsTargetsAfterSeparator(t *testing.T) {
 	argvFile := filepath.Join(t.TempDir(), "argv")
 	t.Setenv("ALPS_TEST_ARGV", argvFile)
 
-	// Only the apt stub is on PATH: no apt-cache (so every operand stays a
-	// repo target) and no snap (so the fallback prompt is skipped).
+	// Only the apt stub is on PATH; no apt-cache or snap; fallback prompt skipped
 	stubDir := t.TempDir()
 	writeArgvStub(t, stubDir, "apt")
 	t.Setenv("PATH", stubDir)
