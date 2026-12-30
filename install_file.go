@@ -108,7 +108,10 @@ func packageNameFromURL(rawURL string) (string, error) {
 		return "", fmt.Errorf("invalid URL %q: %w", rawURL, err)
 	}
 	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
+	if scheme == "http" {
+		return "", fmt.Errorf("plain HTTP URL is not allowed because the file is not encrypted and can be changed in transit; use HTTPS: %s", rawURL)
+	}
+	if scheme != "https" {
 		return "", fmt.Errorf("unsupported URL scheme %q", u.Scheme)
 	}
 	if u.Host == "" {
@@ -151,11 +154,8 @@ func newSecureDownloadClient() *http.Client {
 				return fmt.Errorf("too many redirects")
 			}
 			scheme := strings.ToLower(req.URL.Scheme)
-			if scheme != "http" && scheme != "https" {
+			if scheme != "https" {
 				return fmt.Errorf("refusing redirect to %s", req.URL.Scheme)
-			}
-			if len(via) > 0 && strings.EqualFold(via[len(via)-1].URL.Scheme, "https") && scheme != "https" {
-				return fmt.Errorf("refusing redirect from HTTPS to %s", req.URL.Scheme)
 			}
 			return nil
 		},
@@ -177,6 +177,10 @@ func friendlyDownloadError(err error) error {
 }
 
 func downloadPackageFile(rawURL, dest string) error {
+	u, err := url.Parse(rawURL)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") {
+		return fmt.Errorf("refusing non-HTTPS download %q", rawURL)
+	}
 	resp, err := packageHTTPClient.Get(rawURL)
 	if err != nil {
 		return friendlyDownloadError(err)
@@ -284,9 +288,6 @@ func installFromURL(rawURL string, f pack.Flags, cfg *config.Config) bool {
 	if kind == kindUnknown {
 		ui.Msgf(cfg, ui.LevelError, "unsupported package file type: %s", name)
 		return false
-	}
-	if strings.HasPrefix(strings.ToLower(rawURL), "http://") {
-		ui.Msgf(cfg, ui.LevelWarn, "HTTP is not encrypted and can be changed in transit. Use HTTPS when possible: %s", rawURL)
 	}
 	if f.DryRun {
 		ui.Msgf(cfg, ui.LevelWarn, "DRY-RUN: would download %s and install %s", rawURL, kind)

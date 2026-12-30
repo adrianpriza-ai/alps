@@ -60,6 +60,7 @@ func TestPackageNameFromURL(t *testing.T) {
 		{"https://example.com/download/app.deb?token=1", "app.deb", false},
 		{"https://example.com/app%20one.rpm", "app one.rpm", false},
 		{"HTTPS://example.com/app.deb", "app.deb", false},
+		{"http://example.com/app.deb", "", true},
 		{"https://example.com/", "", true},
 		{"https://example.com/%2e%2e", "", true},
 		{"ftp://example.com/app.deb", "", true},
@@ -77,17 +78,17 @@ func TestPackageNameFromURL(t *testing.T) {
 	}
 }
 
-func TestInstallFromURLHTTPWarnsAndDryRun(t *testing.T) {
+func TestInstallFromURLRejectsPlainHTTP(t *testing.T) {
 	out := captureStdout(t, func() {
-		if !installFromURL("http://example.com/app.deb", pack.Flags{DryRun: true}, config.Load()) {
-			t.Error("installFromURL dry-run returned false")
+		if installFromURL("http://example.com/app.deb", pack.Flags{DryRun: true}, config.Load()) {
+			t.Error("installFromURL accepted a plain HTTP URL")
 		}
 	})
-	if !strings.Contains(strings.ToLower(out), "http is not encrypted") {
-		t.Errorf("output = %q, want HTTP warning", out)
+	if !strings.Contains(out, "plain HTTP URL is not allowed") {
+		t.Errorf("output = %q, want plain HTTP rejection", out)
 	}
-	if !strings.Contains(out, "DRY-RUN: would download http://example.com/app.deb and install .deb package") {
-		t.Errorf("output = %q, want dry-run URL message", out)
+	if strings.Contains(out, "DRY-RUN") {
+		t.Errorf("output = %q, must not reach dry-run for plain HTTP", out)
 	}
 }
 
@@ -158,11 +159,26 @@ func TestDownloadPackageTrustedClientSucceeds(t *testing.T) {
 	}
 }
 
+func TestDownloadPackageRejectsPlainHTTPURL(t *testing.T) {
+	dest := filepath.Join(t.TempDir(), "app.deb")
+	err := downloadPackageFile("http://example.com/app.deb", dest)
+	if err == nil {
+		t.Fatal("downloadPackageFile accepted a plain HTTP URL")
+	}
+	if !strings.Contains(err.Error(), "non-HTTPS") {
+		t.Errorf("error = %v, want non-HTTPS rejection", err)
+	}
+}
+
 func TestDownloadPackageHTTPSizeCap(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", strconv.FormatInt(maxPackageDownloadBytes+1, 10))
 	}))
 	defer srv.Close()
+
+	oldClient := packageHTTPClient
+	packageHTTPClient = srv.Client()
+	defer func() { packageHTTPClient = oldClient }()
 
 	dest := filepath.Join(t.TempDir(), "big.deb")
 	err := downloadPackageFile(srv.URL+"/big.deb", dest)
@@ -190,7 +206,7 @@ func TestHandleFileInstallArgsRejectsUnsupportedScheme(t *testing.T) {
 func TestHandleFileInstallArgsSeparatesURLAndPackageName(t *testing.T) {
 	out := captureStdout(t, func() {
 		remaining, handled, ok := handleFileInstallArgs(
-			[]string{"http://example.com/app.deb", "curl", "-n"}, config.Load())
+			[]string{"https://example.com/app.deb", "curl", "-n"}, config.Load())
 		if !ok || !handled {
 			t.Fatalf("handleFileInstallArgs ok=%v handled=%v, want true,true", ok, handled)
 		}
@@ -202,8 +218,8 @@ func TestHandleFileInstallArgsSeparatesURLAndPackageName(t *testing.T) {
 			t.Error("dry-run flag was lost from remaining args")
 		}
 	})
-	if !strings.Contains(out, "HTTP is not encrypted") {
-		t.Errorf("output = %q, want HTTP warning", out)
+	if strings.Contains(out, "not allowed") {
+		t.Errorf("output = %q, HTTPS must not print a plain HTTP error", out)
 	}
 }
 

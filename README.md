@@ -324,7 +324,7 @@ alps install ./MyApp.dmg          # macOS disk image
 alps install https://example.com/app.deb
 ```
 
-For URLs, alps downloads the file to a temporary directory and installs it by extension. HTTPS downloads verify the server certificate with the system CA store and check the host name. This is not a full browser security model. Plain `http://` URLs show a warning because the file is not encrypted and can be changed in transit. Downloads are capped at 1 GB.
+For URLs, alps downloads the file to a temporary directory and installs it by extension. HTTPS downloads verify the server certificate with the system CA store and check the host name. This is not a full browser security model. Plain `http://` URLs are rejected because the file is not encrypted and can be changed in transit. Use `https://` URLs. Downloads are capped at 1 GB.
 
 Android APKs use `termux-open` (opens the Android package installer), or `adb install`, or `pm install` when available. macOS `.app` bundles and `.dmg` images copy the app to `/Applications`; `.pkg` files use `installer`.
 
