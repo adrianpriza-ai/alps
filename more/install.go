@@ -288,7 +288,7 @@ func UpgradeAll(cfg *config.Config) error {
 		if err != nil {
 			if strings.Contains(err.Error(), "not found in alps-more repo") {
 				fmt.Printf("  %s  %s: no longer in repo (stale) — skipping\n", cfg.Style.SymWarn, sanitizeRemote(name))
-				fmt.Printf("       to remove: alps repo remove %s\n", sanitizeRemote(name))
+				fmt.Printf("       to remove: alps more remove %s\n", sanitizeRemote(name))
 				stale++
 			} else {
 				fmt.Printf("  %s  %s: %v\n", cfg.Style.SymErr, sanitizeRemote(name), sanitizeRemote(err.Error()))

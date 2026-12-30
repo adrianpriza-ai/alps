@@ -35,7 +35,7 @@ func (b *Backend) Update(dryRun bool) error {
 		ui.Msg(b.cfg, ui.LevelError, err.Error())
 		return err
 	}
-	ui.Msg(b.cfg, ui.LevelOK, "repo cache updated")
+	ui.Msg(b.cfg, ui.LevelOK, "more cache updated")
 
 	summary, err := more.CheckUpdates(b.cfg)
 	if err != nil {
@@ -51,7 +51,7 @@ func (b *Backend) Update(dryRun bool) error {
 	}
 	if len(summary.Upgradeable) > 0 {
 		ui.Msgf(b.cfg, ui.LevelInfo,
-			"%d package(s) have updates available — run 'alps repo upgrade' to apply",
+			"%d package(s) have updates available — run 'alps more upgrade' to apply",
 			len(summary.Upgradeable))
 		for _, pkg := range summary.Upgradeable {
 			fmt.Printf("       %s\n", ui.SanitizeRemote(pkg))
@@ -59,7 +59,7 @@ func (b *Backend) Update(dryRun bool) error {
 	}
 	if len(summary.Stale) > 0 {
 		ui.Msgf(b.cfg, ui.LevelWarn,
-			"%d package(s) no longer in repo — run 'alps repo remove <pkg>' to clean up",
+			"%d package(s) no longer in repo — run 'alps more remove <pkg>' to clean up",
 			len(summary.Stale))
 		for _, name := range summary.Stale {
 			fmt.Printf("       %s\n", ui.SanitizeRemote(name))
@@ -132,7 +132,7 @@ func (b *Backend) List(args []string) error {
 // Install installs packages from the repo
 func (b *Backend) Install(pkgs []string, dryRun bool) error {
 	if len(pkgs) == 0 {
-		ui.Msg(b.cfg, ui.LevelError, "Usage: alps repo install <package> [packages...]")
+		ui.Msg(b.cfg, ui.LevelError, "Usage: alps more install <package> [packages...]")
 		return fmt.Errorf("package name required")
 	}
 
@@ -285,7 +285,7 @@ func (b *Backend) removeOrPurge(pkgs []string, dryRun, purge bool) (bool, error)
 // Remove removes packages from the repo
 func (b *Backend) Remove(pkgs []string, dryRun bool) error {
 	if len(pkgs) == 0 {
-		ui.Msg(b.cfg, ui.LevelError, "Usage: alps repo remove <package> [packages...]")
+		ui.Msg(b.cfg, ui.LevelError, "Usage: alps more remove <package> [packages...]")
 		return fmt.Errorf("package name required")
 	}
 	_, err := b.removeOrPurge(pkgs, dryRun, false)
@@ -295,7 +295,7 @@ func (b *Backend) Remove(pkgs []string, dryRun bool) error {
 // Purge purges packages and their config files
 func (b *Backend) Purge(pkgs []string, dryRun bool) error {
 	if len(pkgs) == 0 {
-		ui.Msg(b.cfg, ui.LevelError, "Usage: alps repo purge <package> [packages...]")
+		ui.Msg(b.cfg, ui.LevelError, "Usage: alps more purge <package> [packages...]")
 		return fmt.Errorf("package name required")
 	}
 	_, err := b.removeOrPurge(pkgs, dryRun, true)
@@ -305,7 +305,7 @@ func (b *Backend) Purge(pkgs []string, dryRun bool) error {
 // Search searches for packages in the repo
 func (b *Backend) Search(query string) error {
 	if query == "" {
-		ui.Msg(b.cfg, ui.LevelError, "Usage: alps repo search <query>")
+		ui.Msg(b.cfg, ui.LevelError, "Usage: alps more search <query>")
 		return fmt.Errorf("search query required")
 	}
 	results, err := more.Search(query, b.cfg)

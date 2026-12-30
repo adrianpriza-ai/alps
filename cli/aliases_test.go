@@ -18,7 +18,8 @@ func TestResolveCmd(t *testing.T) {
 	}{
 		{"hard command", "install", "install", false},
 		{"hard command help", "help", "help", false},
-		{"hard command repo", "repo", "repo", false},
+		{"hard command more", "more", "more", false},
+		{"repo alias for more", "repo", "more", false},
 		{"hard command aur", "aur", "aur", false},
 		{"unknown command", "unknown", "", true},
 		{"default alias ins", "ins", "install", false},
@@ -52,10 +53,10 @@ func TestResolveSubCmd(t *testing.T) {
 	}{
 		{"aur install", "aur", "install", "install", false},
 		{"aur search", "aur", "search", "search", false},
-		{"repo update", "repo", "update", "update", false},
-		{"repo install", "repo", "install", "install", false},
+		{"more update", "more", "update", "update", false},
+		{"more install", "more", "install", "install", false},
 		{"unknown aur subcmd", "aur", "unknown", "", true},
-		{"unknown repo subcmd", "repo", "invalid", "", true},
+		{"unknown more subcmd", "more", "invalid", "", true},
 	}
 
 	for _, tt := range tests {
@@ -160,7 +161,7 @@ func TestSubCmdsContainsAURUpdate(t *testing.T) {
 // every valid subcommand must have a help row, and every help row must name
 // a valid subcommand.
 func TestSubCmdHelpCoversEverySubCmd(t *testing.T) {
-	for _, sys := range []string{"aur", "repo", "winget", "scoop", "flatpak", "snap"} {
+	for _, sys := range []string{"aur", "more", "winget", "scoop", "flatpak", "snap"} {
 		rows := SubCmdHelp(sys)
 		if rows == nil {
 			t.Fatalf("SubCmdHelp(%q) = nil, want rows", sys)
@@ -195,7 +196,7 @@ func TestSubCmdHelpCoversEverySubCmd(t *testing.T) {
 // sections by SubCmdHelp.
 func TestCoreHelpRowsCoversCommands(t *testing.T) {
 	subsystems := map[string]bool{
-		"repo": true, "aur": true, "winget": true, "scoop": true, "flatpak": true, "snap": true,
+		"more": true, "aur": true, "winget": true, "scoop": true, "flatpak": true, "snap": true,
 	}
 	rows := CoreHelpRows()
 	labelled := make(map[string]bool, len(rows))
@@ -256,7 +257,7 @@ func TestIsHardCommand(t *testing.T) {
 	}{
 		{"install", true},
 		{"help", true},
-		{"repo", true},
+		{"more", true},
 		{"aur", true},
 		{"unknown", false},
 		{"myalias", false},
@@ -282,9 +283,9 @@ func TestIsValidSubCmd(t *testing.T) {
 		{"aur install", "aur", "install", true},
 		{"aur search", "aur", "search", true},
 		{"aur invalid", "aur", "invalid", false},
-		{"repo install", "repo", "install", true},
-		{"repo update", "repo", "update", true},
-		{"repo invalid", "repo", "invalid", false},
+		{"more install", "more", "install", true},
+		{"more update", "more", "update", true},
+		{"more invalid", "more", "invalid", false},
 		{"invalid system", "invalid", "install", false},
 	}
 

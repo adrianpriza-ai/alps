@@ -12,11 +12,11 @@ import (
 func checkCacheStatus(cfg *config.Config) error {
 	exists, expired := CacheStatus()
 	if !exists {
-		return fmt.Errorf("no cache found, run: alps repo update")
+		return fmt.Errorf("no cache found, run: alps more update")
 	}
 	if expired {
 		fmt.Printf("  %s  repo cache is expired (>90 days). Using old cache.\n", cfg.Style.SymWarn)
-		fmt.Println("        Run 'alps repo update' to refresh.")
+		fmt.Println("        Run 'alps more update' to refresh.")
 		fmt.Println()
 	}
 	return nil
@@ -231,7 +231,7 @@ func ListStale(cfg *config.Config) error {
 	fmt.Printf("  %s  Packages no longer in alps-more repo:\n", cfg.Style.SymWarn)
 	for _, name := range stale {
 		fmt.Printf("    %s  %s\n", cfg.Style.SymBullet, sanitizeRemote(name))
-		fmt.Printf("         to remove: alps repo remove %s\n", sanitizeRemote(name))
+		fmt.Printf("         to remove: alps more remove %s\n", sanitizeRemote(name))
 	}
 	return nil
 }

@@ -12,7 +12,7 @@ var hardCommands = map[string]bool{
 	"help": true, "--help": true, "-h": true,
 	"version": true, "--version": true,
 	"aliases": true, "config-show": true, "completion": true, "self-update": true,
-	"repo": true, "aur": true, "winget": true, "scoop": true, "flatpak": true, "snap": true,
+	"more": true, "aur": true, "winget": true, "scoop": true, "flatpak": true, "snap": true,
 	"install": true, "remove": true, "purge": true,
 	"update": true, "upgrade": true, "full-upgrade": true,
 	"search": true, "show": true, "list": true,
@@ -127,13 +127,13 @@ var subCmdHelp = map[string][][3]string{
 		{"clone", " <pkg>", "clone AUR PKGBUILD for inspection"},
 		{"orphans", "", "list AUR orphan packages"},
 	},
-	"repo": {
-		{"update", "", "refresh repo cache"},
+	"more": {
+		{"update", "", "refresh more cache"},
 		{"list", "", "list available packages"},
 		{"install", " <pkg|url>", "install pkg or from a URL"},
-		{"remove", " <pkg>", "remove a repo package"},
-		{"purge", " <pkg>", "remove a repo package and its data"},
-		{"search", " <query>", "search repo packages"},
+		{"remove", " <pkg>", "remove an alps-more package"},
+		{"purge", " <pkg>", "remove an alps-more package and its data"},
+		{"search", " <query>", "search alps-more packages"},
 		{"upgrade", " [pkg]", "upgrade installed package(s)"},
 		{"clean", "", "remove build cache"},
 	},
@@ -209,7 +209,7 @@ var validSubCmds = map[string]map[string]bool{
 		"remove": true, "clean": true, "build-local": true, "fetch-abs": true,
 		"update": true, "upgrade": true, "info": true, "clone": true, "orphans": true,
 	},
-	"repo": {
+	"more": {
 		"update": true, "list": true, "install": true,
 		"remove": true, "purge": true, "search": true, "upgrade": true, "clean": true,
 	},

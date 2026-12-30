@@ -76,8 +76,8 @@ func main() {
 
 func dispatchResolved(resolved string, args []string, cfg *config.Config) {
 	switch resolved {
-	case "repo":
-		runRepo(args, cfg)
+	case "more":
+		runMore(args, cfg)
 	case "aur":
 		runAUR(args, cfg)
 	case "winget":
@@ -1329,16 +1329,16 @@ func chownBuildDir(dir string) error {
 	})
 }
 
-func runRepo(args []string, cfg *config.Config) {
+func runMore(args []string, cfg *config.Config) {
 	ui.PrintHeader(cfg)
 
 	if len(args) == 0 {
-		ui.Msg(cfg, ui.LevelError, "Usage: alps repo <update|list|install|remove|purge|search|upgrade> [package]")
+		ui.Msg(cfg, ui.LevelError, "Usage: alps more <update|list|install|remove|purge|search|upgrade> [package]")
 		os.Exit(1)
 	}
 
 	rawSubcmd := args[0]
-	subcmd, err := cli.ResolveSubCmd("repo", rawSubcmd, cfg)
+	subcmd, err := cli.ResolveSubCmd("more", rawSubcmd, cfg)
 	if err != nil {
 		ui.Msgf(cfg, ui.LevelError, "%v", err)
 		os.Exit(1)
@@ -1348,7 +1348,7 @@ func runRepo(args []string, cfg *config.Config) {
 	dryRun := restFlags.DryRun
 
 	if restFlags.NoConfirm {
-		ui.Msg(cfg, ui.LevelError, "-y/--noconfirm is not supported for alps repo operations. Run without -y so prompts stay interactive.")
+		ui.Msg(cfg, ui.LevelError, "-y/--noconfirm is not supported for alps more operations. Run without -y so prompts stay interactive.")
 		os.Exit(1)
 	}
 
@@ -1402,7 +1402,7 @@ func runRepo(args []string, cfg *config.Config) {
 		}
 
 	default:
-		ui.Msgf(cfg, ui.LevelError, "Unknown repo subcommand: %s", subcmd)
+		ui.Msgf(cfg, ui.LevelError, "Unknown more subcommand: %s", subcmd)
 		os.Exit(1)
 	}
 }

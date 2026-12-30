@@ -212,8 +212,8 @@ func PrintHelp(cfg *config.Config) {
 	})
 	fmt.Println()
 
-	printSectionTitle(cfg, "Repo")
-	printRows(cfg, 23, cli.SubCmdHelp("repo"))
+	printSectionTitle(cfg, "More")
+	printRows(cfg, 23, cli.SubCmdHelp("more"))
 	fmt.Println()
 
 	// Distro-specific subcommands

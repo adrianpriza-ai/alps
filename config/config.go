@@ -83,10 +83,11 @@ var DefaultAliases = map[string]string{
 	"cl":  "clean",
 	"ed":  "edit-sources",
 	// subsystems
-	"wg": "winget",
-	"sc": "scoop",
-	"fp": "flatpak",
-	"sk": "snap",
+	"repo": "more",
+	"wg":   "winget",
+	"sc":   "scoop",
+	"fp":   "flatpak",
+	"sk":   "snap",
 }
 
 // DefaultSubCmdAliases are built-in short aliases for subcommands.

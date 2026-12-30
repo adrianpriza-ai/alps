@@ -116,7 +116,7 @@ alps completion zsh > $(brew --prefix)/share/zsh/site-functions/_alps
 
 > **Note:** For Zsh, run `autoload -U compinit && compinit` in your shell (or add it to `~/.zshrc`) to enable completions.
 
-Completion is environment-aware: AUR subcommands only appear on Arch, snap only on Debian/Ubuntu, neither on Termux. Tab-completing `alps aur install` draws from a local AUR name cache populated by every search. `alps repo install [TAB]` completes live from the alps-more cache.
+Completion is environment-aware: AUR subcommands only appear on Arch, snap only on Debian/Ubuntu, neither on Termux. Tab-completing `alps aur install` draws from a local AUR name cache populated by every search. `alps more install [TAB]` completes live from the alps-more cache.
 
 ## Self-update
 
@@ -137,10 +137,10 @@ All downloads are HTTPS-only and redirects to plain HTTP are refused. If a syste
 
 | Flag | Description | Supported Subsystems |
 |-|-|-|
-| `-n, --dry-run` | Preview actions without making changes | All (repo, aur, extra, apt, pacman, dnf, zypper, apk) |
+| `-n, --dry-run` | Preview actions without making changes | All (more, aur, extra, apt, pacman, dnf, zypper, apk) |
 | `-y, --noconfirm` | Skip confirmation prompts | Main package managers only (apt, pacman, dnf, zypper, apk) |
 
-**Important**: `-y` is **intentionally not supported** for secondary package managers (`aur`, `repo`, `extra`) and fallback paths. Those operations always require explicit confirmation.
+**Important**: `-y` is **intentionally not supported** for secondary package managers (`aur`, `more`, `extra`) and fallback paths. Those operations always require explicit confirmation.
 
 ## Usage
 
@@ -162,7 +162,7 @@ alps <command> [args]
 | `autoremove` | Remove orphaned dependencies |
 | `autoclean` | Clean package cache |
 | `clean` | Clean all cached packages |
-| `repo <subcommand>` | Manage alps-more packages |
+| `more <subcommand>` | Manage alps-more packages |
 | `aur <subcommand>` | AUR management (Arch only) |
 | `snap/flatpak/winget/scoop <subcommand>` | Manage that package manager directly |
 | `completion <shell>` | Generate shell completion |
@@ -188,6 +188,7 @@ Unknown commands error out instead of being passed silently to the backend.
 | `fug` | full-upgrade | `cl` | clean |
 | `fp` | flatpak | `sk` | snap |
 | `wg` | winget | `sc` | scoop |
+| `repo` | more | | |
 
 **Subcommand-only** (work inside any subsystem that has a matching subcommand):
 
@@ -201,7 +202,7 @@ Unknown commands error out instead of being passed silently to the backend.
 alps fp ins firefox       # flatpak install firefox
 alps sk ins firefox       # snap install firefox
 alps aur se neovim-git    # aur search neovim-git
-alps repo ins ollama      # alps-more install ollama
+alps more ins ollama      # alps-more install ollama
 alps aur bl ./mypkg       # aur build-local ./mypkg
 ```
 
@@ -334,17 +335,17 @@ Cross-distro script repo for tools and applications not available in native pack
 ### Quick Start
 
 ```bash
-alps repo update                            # refresh cache from fastest mirror
-alps repo list                              # list available packages for your distro
-alps repo list install                      # list installed packages (alps-more + remote)
-alps repo list remove                       # list stale packages no longer in repo
-alps repo search <query>                    # search by name or description
-alps repo install <pkg>                     # install (preview required)
-alps repo install github.com/user/repo@main # install from any supported forge
-alps repo upgrade [pkg]                     # upgrade one or all installed packages
-alps repo remove <pkg>                      # remove package
-alps repo purge <pkg>                       # remove package and delete config/data
-alps repo clean                             # remove build cache (~/.cache/alps/more)
+alps more update                            # refresh cache from fastest mirror
+alps more list                              # list available packages for your distro
+alps more list install                      # list installed packages (alps-more + remote)
+alps more list remove                       # list stale packages no longer in repo
+alps more search <query>                    # search by name or description
+alps more install <pkg>                     # install (preview required)
+alps more install github.com/user/repo@main # install from any supported forge
+alps more upgrade [pkg]                     # upgrade one or all installed packages
+alps more remove <pkg>                      # remove package
+alps more purge <pkg>                       # remove package and delete config/data
+alps more clean                             # remove build cache (~/.cache/alps/more)
 ```
 
 ### Authoring Packages

@@ -123,7 +123,7 @@ func aurInstalledCmd() string {
 // from cli so the generated scripts cannot drift from the command tables.
 func subcommandWords() map[string]string {
 	words := make(map[string]string, 6)
-	for _, sys := range []string{"repo", "aur", "winget", "scoop", "flatpak", "snap"} {
+	for _, sys := range []string{"more", "aur", "winget", "scoop", "flatpak", "snap"} {
 		words[sys] = strings.Join(cli.ValidSubCmds(sys), " ")
 	}
 	return words
@@ -224,20 +224,20 @@ func genFish(w io.Writer, cmds []string, aliases map[string]string, subcmds map[
 # top-level commands
 # $t[1]=alps  $t[2]=cmd  $t[3]=subcmd  $t[4]=arg
 
-# repo subcommands
-complete -c alps -n 'set -l t (commandline -poc); contains -- "$t[2]" repo; and test (count $t) -eq 2' \
-    -a '%s' -d 'repo subcommand'
+# more subcommands (repo alias included)
+complete -c alps -n 'set -l t (commandline -poc); contains -- "$t[2]" more repo; and test (count $t) -eq 2' \
+    -a '%s' -d 'more subcommand'
 
-# repo list sub-actions
-complete -c alps -n 'set -l t (commandline -poc); contains -- "$t[2]" repo; and contains -- "$t[3]" list ls; and test (count $t) -eq 3' \
+# more list sub-actions
+complete -c alps -n 'set -l t (commandline -poc); contains -- "$t[2]" more repo; and contains -- "$t[3]" list ls; and test (count $t) -eq 3' \
     -a 'install remove' -d 'list action'
 
-# repo install/search → alps-more packages
-complete -c alps -n 'set -l t (commandline -poc); contains -- "$t[2]" repo; and contains -- "$t[3]" install ins search se' \
+# more install/search → alps-more packages
+complete -c alps -n 'set -l t (commandline -poc); contains -- "$t[2]" more repo; and contains -- "$t[3]" install ins search se' \
     -a "(%s)" -d 'alps-more package'
 
-# repo remove/purge/upgrade → installed alps-more packages
-complete -c alps -n 'set -l t (commandline -poc); contains -- "$t[2]" repo; and contains -- "$t[3]" remove rm purge pu upgrade ug' \
+# more remove/purge/upgrade → installed alps-more packages
+complete -c alps -n 'set -l t (commandline -poc); contains -- "$t[2]" more repo; and contains -- "$t[3]" remove rm purge pu upgrade ug' \
     -a "(%s)" -d 'installed alps-more package'
 
 # aur subcommands
@@ -289,7 +289,7 @@ complete -c alps -n 'set -l t (commandline -poc); contains -- "$t[2]" install in
 # top-level remove/purge → installed packages
 complete -c alps -n 'set -l t (commandline -poc); contains -- "$t[2]" remove rm purge pu; and test (count $t) -eq 2' \
     -a "(%s)" -d 'installed package'
-`, subcmds["repo"], morePkgs, moreInstalled,
+`, subcmds["more"], morePkgs, moreInstalled,
 		subcmds["aur"], pkgList, aurNames,
 		aurNames,
 		aurInstalled,
@@ -355,7 +355,7 @@ _alps_completions() {
         remove|rm|purge|pu)
             _alps_from_cmd "$cur" "%s"
             ;;
-        repo)
+        more|repo)
             case "${words[2]}" in
                 list)
                     COMPREPLY=($(compgen -W "install remove" -- "$cur"))
@@ -427,7 +427,7 @@ complete -F _alps_completions alps
 `, cmdList,
 		pkgList, pkgList, installedList,
 		morePkgs, moreInstalled,
-		subcmds["repo"],
+		subcmds["more"],
 		pkgList, aurNames, aurNames,
 		aurInstalled,
 		subcmds["aur"],
@@ -491,7 +491,7 @@ _alps() {
                     installed=(${(f)"$(%s)"})
                     _describe 'installed package' installed
                     ;;
-                repo)
+                more|repo)
                     case ${words[3]} in
                         list)
                             local -a list_actions
@@ -509,9 +509,9 @@ _alps() {
                             _describe 'installed alps-more package' moreinst
                             ;;
                         *)
-                            local -a repo_subcmds
-                            repo_subcmds=(%s)
-                            _describe 'repo subcommand' repo_subcmds
+                            local -a more_subcmds
+                            more_subcmds=(%s)
+                            _describe 'more subcommand' more_subcmds
                             ;;
                     esac
                     ;;
@@ -592,7 +592,7 @@ _alps
 `, strings.Join(cmdList, "\n                "),
 		pkgList, pkgList, installedList,
 		morePkgs, moreInstalled,
-		subcmds["repo"],
+		subcmds["more"],
 		pkgList, aurNames, aurNames,
 		aurInstalled,
 		subcmds["aur"],

@@ -8,16 +8,16 @@ ALPSMORE files are INI-style metadata files for the **alps-more** cross-distro s
 
 ### Users
 ```bash
-alps repo update                       # refresh cache
-alps repo search <pkg>                 # search
-alps repo list                         # list available
-alps repo list install                 # list installed
-alps repo install <pkg>                # install (preview required)
-alps repo install github.com/user/repo # install from a git forge
-alps repo upgrade [pkg]                # upgrade
-alps repo remove <pkg>                 # remove
-alps repo purge <pkg>                  # remove + delete config
-alps repo clean                        # remove build cache
+alps more update                       # refresh cache
+alps more search <pkg>                 # search
+alps more list                         # list available
+alps more list install                 # list installed
+alps more install <pkg>                # install (preview required)
+alps more install github.com/user/repo # install from a git forge
+alps more upgrade [pkg]                # upgrade
+alps more remove <pkg>                 # remove
+alps more purge <pkg>                  # remove + delete config
+alps more clean                        # remove build cache
 ```
 
 ### Authors
@@ -47,27 +47,27 @@ cmd_end
 
 ### Supported Hosts
 
-`alps repo install` only accepts these git forge hosts:
+`alps more install` only accepts these git forge hosts:
 
 | Host | Platform | Install example |
 |-|-|-|
-| `github.com` | GitHub | `alps repo install github.com/user/repo@main` |
-| `codeberg.org` | Codeberg | `alps repo install codeberg.org/user/repo@main` |
-| `gitlab.com` | GitLab | `alps repo install gitlab.com/user/repo@main` |
-| `gitea.com` | Gitea | `alps repo install gitea.com/user/repo@main` |
-| `sr.ht` | SourceHut | `alps repo install sr.ht/~user/repo@main` |
-| `git.savannah.gnu.org` | GNU Savannah | `alps repo install git.savannah.gnu.org/git/emacs.git@main` |
-| `git.kernel.org` | kernel.org | `alps repo install git.kernel.org/pub/scm/...@main` |
-| `git.code.sf.net` | SourceForge | `alps repo install git.code.sf.net/p/foo/bar@main` |
-| `gitlab.freedesktop.org` | Freedesktop | `alps repo install gitlab.freedesktop.org/mesa/mesa@main` |
-| `pagure.io` | Pagure | `alps repo install pagure.io/fedora-infra/clipboard.git@main` |
-| `salsa.debian.org` | Salsa | `alps repo install salsa.debian.org/debian/some-package@main` |
-| `git.savannah.nongnu.org` | GNU Savannah | `alps repo install git.savannah.nongnu.org/cgit/inkscape.git@main` |
-| `gitee.com` | Gitee | `alps repo install gitee.com/user/repo@main` |
-| `gitcode.com` | GitCode | `alps repo install gitcode.com/user/repo@main` |
-| `atomgit.com` | AtomGit | `alps repo install atomgit.com/user/repo@main` |
-| `cnb.cool` | CNB (Cloud Native Build) | `alps repo install cnb.cool/group/repo@main` |
-| `huggingface.co` | Hugging Face | `alps repo install huggingface.co/user/repo@main` |
+| `github.com` | GitHub | `alps more install github.com/user/repo@main` |
+| `codeberg.org` | Codeberg | `alps more install codeberg.org/user/repo@main` |
+| `gitlab.com` | GitLab | `alps more install gitlab.com/user/repo@main` |
+| `gitea.com` | Gitea | `alps more install gitea.com/user/repo@main` |
+| `sr.ht` | SourceHut | `alps more install sr.ht/~user/repo@main` |
+| `git.savannah.gnu.org` | GNU Savannah | `alps more install git.savannah.gnu.org/git/emacs.git@main` |
+| `git.kernel.org` | kernel.org | `alps more install git.kernel.org/pub/scm/...@main` |
+| `git.code.sf.net` | SourceForge | `alps more install git.code.sf.net/p/foo/bar@main` |
+| `gitlab.freedesktop.org` | Freedesktop | `alps more install gitlab.freedesktop.org/mesa/mesa@main` |
+| `pagure.io` | Pagure | `alps more install pagure.io/fedora-infra/clipboard.git@main` |
+| `salsa.debian.org` | Salsa | `alps more install salsa.debian.org/debian/some-package@main` |
+| `git.savannah.nongnu.org` | GNU Savannah | `alps more install git.savannah.nongnu.org/cgit/inkscape.git@main` |
+| `gitee.com` | Gitee | `alps more install gitee.com/user/repo@main` |
+| `gitcode.com` | GitCode | `alps more install gitcode.com/user/repo@main` |
+| `atomgit.com` | AtomGit | `alps more install atomgit.com/user/repo@main` |
+| `cnb.cool` | CNB (Cloud Native Build) | `alps more install cnb.cool/group/repo@main` |
+| `huggingface.co` | Hugging Face | `alps more install huggingface.co/user/repo@main` |
 
 Branch must always be explicit (`@main`, `@master`, `@dev`, etc.)
 
@@ -623,7 +623,7 @@ Checks before install:
 5. **Strict mode**: `remove_begin` optional; auto-generated from macros
 6. **Free mode**: `remove_begin`/`remove_end` required
 
-The same checks re-run on every `alps repo upgrade`, so a package cannot be
+The same checks re-run on every `alps more upgrade`, so a package cannot be
 upgraded to a revision that drops your architecture, distro or dependencies.
 
 Safety features:
@@ -652,7 +652,7 @@ Macros only require **HTTPS**. Any host is allowed since the ALPSMORE maintainer
 | `main.txt` | `/var/cache/alps/more/main.txt` | Cached repo index (Termux: `$PREFIX/var/cache/alps/more/`, macOS: `~/Library/Caches/alps/more/main.txt`) |
 | `installed.json` | `/var/lib/alps/installed.json` | Installed packages + owned items (Termux: `$PREFIX/var/lib/alps/`, macOS: `~/Library/Application Support/alps/installed.json`) |
 
-Cache expires after 90 days; run `alps repo update` to refresh.
+Cache expires after 90 days; run `alps more update` to refresh.
 
 ---
 
@@ -662,7 +662,7 @@ Cache expires after 90 days; run `alps repo update` to refresh.
 
 **Option 2:** Self-host on GitHub/GitLab
 - Place `ALPSMORE` at repo root
-- Users install: `alps repo install github.com/you/repo@branch` (branch required)
+- Users install: `alps more install github.com/you/repo@branch` (branch required)
 - **Security**: Branch specification is required (no mutable HEAD/main/master fallbacks)
 
 **Checklist:**
@@ -686,7 +686,7 @@ The `more/` package has been reviewed and hardened. Key security improvements th
 - All download paths share one capped fetcher and one streaming/atomic writer, so the size limit and digest check can't regress.
 - Macro-generated shell commands now quote `source`/`dest`/`service`/`dir` via `shellQuote`, and parent directories are computed in Go (`filepath.Dir`) instead of `$(dirname …)` in the shell. Paths with spaces no longer break installs, and `$(…)` in a macro argument is no longer executed.
 - `installed.json` read-modify-write is serialized across goroutines and processes via a mutex plus an advisory flock on a `.lock` file.
-- `alps repo search` also matches `Author` and `Deps`, not just name/description.
+- `alps more search` also matches `Author` and `Deps`, not just name/description.
 - The progress bar hides its `\r`/`\033[K` control characters when stdout isn't a TTY.
 
 ## Best Practices
@@ -704,8 +704,8 @@ The `more/` package has been reviewed and hardened. Key security improvements th
 
 | Issue | Solution |
 |-|-|
-| Package not found | Run `alps repo update` |
-| Cache missing/expired | Run `alps repo update` |
+| Package not found | Run `alps more update` |
+| Cache missing/expired | Run `alps more update` |
 | Wrong architecture | Check `arch` field supports your CPU |
 | Missing deps | Install listed binaries first |
 | Items not removed on uninstall | Check if using structured macros for tracking |

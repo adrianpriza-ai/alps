@@ -404,10 +404,10 @@ func BuildCacheDir() (string, error) {
 func ReadCache() ([]byte, error) {
 	data, err := os.ReadFile(getCacheFile())
 	if err != nil {
-		return nil, fmt.Errorf("cache not found, run: alps repo update")
+		return nil, fmt.Errorf("cache not found, run: alps more update")
 	}
 	if !hasValidEntries(data) {
-		return nil, fmt.Errorf("cache is corrupt or empty, run: alps repo update")
+		return nil, fmt.Errorf("cache is corrupt or empty, run: alps more update")
 	}
 	return data, nil
 }

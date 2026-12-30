@@ -24,7 +24,7 @@ import (
 //    macOS:   ~/Library/Caches/alps/more
 //
 //    Contents: main.txt (package index from mirrors), last_sync (timestamp).
-//    Expendable: yes — re-fetched by `alps repo update`.
+//    Expendable: yes — re-fetched by `alps more update`.
 //    Functions: getCacheFile(), getLastSyncFile(), ensureCacheDir().
 //
 // 2. Build cache — getBuildCacheRoot()
