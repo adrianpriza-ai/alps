@@ -393,8 +393,7 @@ func installArchPackage(p string, f pack.Flags, cfg *config.Config) bool {
 		ui.Msg(cfg, ui.LevelError, "Cannot install Arch package: pacman was not found")
 		return false
 	}
-	pacmanInstallFilePkgs([]string{p}, f.DryRun, f.NoConfirm, f.Force, cfg)
-	return true
+	return pacmanInstallFilePkgs([]string{p}, f.DryRun, f.NoConfirm, f.Force, cfg)
 }
 
 func installAlpineAPK(p string, f pack.Flags, cfg *config.Config) bool {

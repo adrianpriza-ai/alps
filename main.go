@@ -115,7 +115,7 @@ func runPkg(subcmd string, args []string, cfg *config.Config) {
 	if subcmd == "install" {
 		remaining, handled, ok := handleFileInstallArgs(args, cfg)
 		if !ok {
-			return
+			os.Exit(1)
 		}
 		if handled {
 			if rest, _ := splitFlagsAll(remaining); len(rest) == 0 {
@@ -761,7 +761,9 @@ func runPacmanWithAURFallback(args []string, dryRun bool, cfg *config.Config) {
 		pacmanInstallRepoPkgs(repoPkgs, dryRun, noConfirm, flags.Force, cfg)
 	}
 	if len(filePkgs) > 0 {
-		pacmanInstallFilePkgs(filePkgs, dryRun, noConfirm, flags.Force, cfg)
+		if !pacmanInstallFilePkgs(filePkgs, dryRun, noConfirm, flags.Force, cfg) {
+			os.Exit(1)
+		}
 	}
 	for _, dir := range pkgbuildDirs {
 		if dryRun {
@@ -770,7 +772,7 @@ func runPacmanWithAURFallback(args []string, dryRun bool, cfg *config.Config) {
 		}
 		if err := aur.BuildLocal(dir, false); err != nil {
 			ui.Msgf(cfg, ui.LevelError, "%v", err)
-			return
+			os.Exit(1)
 		}
 	}
 
@@ -785,15 +787,16 @@ func pacmanInstallRepoPkgs(repoPkgs []string, dryRun, noConfirm, force bool, cfg
 	pacmanInstallTargets("-S", repoPkgs, dryRun, noConfirm, force, cfg)
 }
 
-func pacmanInstallFilePkgs(filePkgs []string, dryRun, noConfirm, force bool, cfg *config.Config) {
-	pacmanInstallTargets("-U", filePkgs, dryRun, noConfirm, force, cfg)
+func pacmanInstallFilePkgs(filePkgs []string, dryRun, noConfirm, force bool, cfg *config.Config) bool {
+	return pacmanInstallTargets("-U", filePkgs, dryRun, noConfirm, force, cfg)
 }
 
-func pacmanInstallTargets(mode string, targets []string, dryRun, noConfirm, force bool, cfg *config.Config) {
+// pacmanInstallTargets reports whether pacman succeeded.
+func pacmanInstallTargets(mode string, targets []string, dryRun, noConfirm, force bool, cfg *config.Config) bool {
 	if !dryRun {
 		if err := ensureSudo(); err != nil {
 			ui.Msg(cfg, ui.LevelError, "sudo authentication failed")
-			return
+			return false
 		}
 	}
 	pacmanArgs := []string{mode}
@@ -826,7 +829,7 @@ func pacmanInstallTargets(mode string, targets []string, dryRun, noConfirm, forc
 	}
 	if err != nil {
 		ui.Msgf(cfg, ui.LevelError, "%v", err)
-		return
+		return false
 	}
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -837,9 +840,10 @@ func pacmanInstallTargets(mode string, targets []string, dryRun, noConfirm, forc
 		} else {
 			ui.Msgf(cfg, ui.LevelError, "Installation failed: %v", err)
 		}
-	} else {
-		ui.Msg(cfg, ui.LevelOK, "Done.")
+		return false
 	}
+	ui.Msg(cfg, ui.LevelOK, "Done.")
+	return true
 }
 
 func isFilePath(s string) bool {
@@ -1229,31 +1233,13 @@ func runSelfUpdate(args []string, cfg *config.Config) {
 			ui.Msgf(cfg, ui.LevelInfo, "Run 'alps self-update' to rebuild the %s package for %s", install.Manager, upd.Latest)
 			return
 		}
-		if _, err := exec.LookPath(install.Manager); err != nil {
-			ui.Msgf(cfg, ui.LevelError, "self-update failed: %s is needed to rebuild the package", install.Manager)
-			os.Exit(1)
-		}
-		dir, err := selfupdate.FetchBuildFile(upd, install.Manager)
-		if err != nil {
+		if err := rebuildLocalPackage(upd, install, cfg); err != nil {
 			ui.Msgf(cfg, ui.LevelError, "self-update failed: %v", err)
 			os.Exit(1)
 		}
-		defer os.RemoveAll(dir)
-		if err := chownBuildDir(dir); err != nil {
-			ui.Msgf(cfg, ui.LevelError, "self-update failed: %v", err)
+		if err := selfupdate.VerifyInstalled(upd.Latest); err != nil {
+			ui.Msgf(cfg, ui.LevelWarn, "%v", err)
 			os.Exit(1)
-		}
-		ui.Msgf(cfg, ui.LevelInfo, "Building and installing the %s package for %s...", install.Manager, upd.Latest)
-		switch install.Manager {
-		case "pacman":
-			if err := aur.BuildLocalVerified(dir); err != nil {
-				ui.Msgf(cfg, ui.LevelError, "self-update failed: %v", err)
-				os.Exit(1)
-			}
-		case "apk":
-			if !buildLocalAPKBUILD(dir, cfg, pack.Flags{NoConfirm: true}) {
-				os.Exit(1)
-			}
 		}
 		ui.Msgf(cfg, ui.LevelOK, "Updated alps (%s package) to %s", install.Manager, upd.Latest)
 		return
@@ -1273,6 +1259,35 @@ func runSelfUpdate(args []string, cfg *config.Config) {
 		ui.Msgf(cfg, ui.LevelWarn, "the binary was updated, but some extra files could not be refreshed: %v", err)
 	}
 	ui.Msgf(cfg, ui.LevelOK, "Updated alps to %s", upd.Latest)
+}
+
+// rebuildLocalPackage fetches the build file, rebuilds the local package, and
+// installs it. It removes its temp directory before returning, so callers can
+// exit on error after the cleanup has run.
+func rebuildLocalPackage(upd *selfupdate.Update, install selfupdate.Install, cfg *config.Config) error {
+	if _, err := exec.LookPath(install.Manager); err != nil {
+		return fmt.Errorf("%s is needed to rebuild the package", install.Manager)
+	}
+	dir, err := selfupdate.FetchBuildFile(upd, install.Manager)
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	if err := chownBuildDir(dir); err != nil {
+		return err
+	}
+	ui.Msgf(cfg, ui.LevelInfo, "Building and installing the %s package for %s...", install.Manager, upd.Latest)
+	switch install.Manager {
+	case "pacman":
+		if err := aur.BuildLocalVerified(dir); err != nil {
+			return err
+		}
+	case "apk":
+		if !buildLocalAPKBUILD(dir, cfg, pack.Flags{NoConfirm: true}) {
+			return fmt.Errorf("%s package build failed", install.Manager)
+		}
+	}
+	return nil
 }
 
 func formatSteps(steps [][]string) string {
