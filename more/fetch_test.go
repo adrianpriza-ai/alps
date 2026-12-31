@@ -6,11 +6,17 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path"
+	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/adrianpriza-ai/alps/config"
 )
 
 // TestParseALPSMOREWithHeader verifies that a valid ALPSMORE with a [name] header
@@ -617,4 +623,246 @@ func TestResolveServerClosesHEADBodies(t *testing.T) {
 		t.Errorf("resolveServer = %q, want %q", got, s4.URL)
 	}
 	waitForCloses(t, &closes, 1)
+}
+
+// TestParseEntryList verifies the new-style main.txt parser accepts plain
+// "<name>.txt" lists and rejects malformed or unsafe lines.
+func TestParseEntryList(t *testing.T) {
+	names, err := parseEntryList([]byte("# comment\n\nfoo.txt\nbar-baz.txt\n  qux.txt  \n"))
+	if err != nil {
+		t.Fatalf("parseEntryList error: %v", err)
+	}
+	if len(names) != 3 || names[0] != "foo" || names[1] != "bar-baz" || names[2] != "qux" {
+		t.Errorf("names = %v, want [foo bar-baz qux]", names)
+	}
+
+	bad := []string{
+		"[foo]\ndesc=x\n",
+		"foo\n",
+		"../evil.txt\n",
+		"-evil.txt\n",
+		"foo/bar.txt\n",
+		"foo.txt\nfoo.txt\n",
+	}
+	for _, input := range bad {
+		if _, err := parseEntryList([]byte(input)); err == nil {
+			t.Errorf("parseEntryList(%q) should fail", input)
+		}
+	}
+}
+
+func TestManifestContentValid(t *testing.T) {
+	if !manifestContentValid([]byte("[pkg1]\ndesc=test\n")) {
+		t.Error("legacy manifest should be valid")
+	}
+	if !manifestContentValid([]byte("pkg1.txt\npkg2.txt\n")) {
+		t.Error("entry list should be valid")
+	}
+	if manifestContentValid([]byte("not valid content\n")) {
+		t.Error("random text should be invalid")
+	}
+}
+
+func TestIndexBaseURL(t *testing.T) {
+	if got, want := indexBaseURL(primaryURL), "https://adrianpriza-ai.github.io/alps-more/"; got != want {
+		t.Errorf("indexBaseURL(primaryURL) = %q, want %q", got, want)
+	}
+	if got, want := indexBaseURL(fallbackURL), "https://moreland.codeberg.page/alps-more/"; got != want {
+		t.Errorf("indexBaseURL(fallbackURL) = %q, want %q", got, want)
+	}
+}
+
+func TestBuildManifestFromEntryList(t *testing.T) {
+	files := map[string][]byte{
+		"https://example.test/alps-more/entry/foo.txt": []byte("[foo]\ndesc=Foo\ncmd_begin\n  echo foo\ncmd_end\n"),
+		"https://example.test/alps-more/entry/bar.txt": []byte("[bar]\ndesc=Bar\ncmd_begin\n  echo bar\ncmd_end\n"),
+	}
+	fetch := func(u string) ([]byte, error) {
+		d, ok := files[u]
+		if !ok {
+			return nil, fmt.Errorf("not found: %s", u)
+		}
+		return d, nil
+	}
+
+	combined, err := buildManifestFromEntryList("https://example.test/alps-more/", []string{"foo", "bar"}, fetch)
+	if err != nil {
+		t.Fatalf("buildManifestFromEntryList error: %v", err)
+	}
+	entries, err := Parse(combined)
+	if err != nil {
+		t.Fatalf("combined manifest did not parse: %v\n%s", err, combined)
+	}
+	if len(entries) != 2 || entries["foo"] == nil || entries["bar"] == nil {
+		t.Errorf("entries = %v, want foo and bar", entries)
+	}
+
+	// Missing file fails clearly.
+	if _, err := buildManifestFromEntryList("https://example.test/alps-more/", []string{"gone"}, fetch); err == nil {
+		t.Error("expected error for missing entry file")
+	}
+
+	// Entry file whose [name] does not match its list name fails.
+	mismatch := func(u string) ([]byte, error) {
+		return []byte("[other]\ndesc=Other\n"), nil
+	}
+	if _, err := buildManifestFromEntryList("https://example.test/alps-more/", []string{"foo"}, mismatch); err == nil {
+		t.Error("expected error for mismatched [name]")
+	}
+
+	// An entry file must hold exactly one entry, starting with its own section.
+	for name, body := range map[string]string{
+		"two sections": "[foo]\ndesc=Foo\n\n[bar]\ndesc=Bar\n",
+		"leading junk": "junk=1\n[foo]\ndesc=Foo\n",
+	} {
+		body := []byte(body)
+		bad := func(string) ([]byte, error) { return body, nil }
+		if _, err := buildManifestFromEntryList("https://example.test/alps-more/", []string{"foo"}, bad); err == nil {
+			t.Errorf("expected error for entry file with %s", name)
+		}
+	}
+}
+
+// TestBuildManifestFromEntryListParallel checks that entries come back in list
+// order and that no more than maxParallelEntryFetches fetches run at once.
+func TestBuildManifestFromEntryListParallel(t *testing.T) {
+	var names []string
+	var mu sync.Mutex
+	active, peak := 0, 0
+	fetch := func(u string) ([]byte, error) {
+		mu.Lock()
+		active++
+		if active > peak {
+			peak = active
+		}
+		mu.Unlock()
+		time.Sleep(5 * time.Millisecond)
+		mu.Lock()
+		active--
+		mu.Unlock()
+		name := strings.TrimSuffix(path.Base(u), ".txt")
+		return []byte("[" + name + "]\ndesc=" + name + "\n"), nil
+	}
+	total := maxParallelEntryFetches * 3
+	for i := 0; i < total; i++ {
+		names = append(names, fmt.Sprintf("pkg%02d", i))
+	}
+
+	combined, err := buildManifestFromEntryList("https://example.test/alps-more", names, fetch)
+	if err != nil {
+		t.Fatalf("buildManifestFromEntryList error: %v", err)
+	}
+	entries, err := Parse(combined)
+	if err != nil {
+		t.Fatalf("combined manifest did not parse: %v", err)
+	}
+	if len(entries) != total {
+		t.Errorf("got %d entries, want %d", len(entries), total)
+	}
+	var got []string
+	for _, line := range strings.Split(strings.TrimSpace(string(combined)), "\n") {
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			got = append(got, strings.Trim(line, "[]"))
+		}
+	}
+	if strings.Join(got, ",") != strings.Join(names, ",") {
+		t.Errorf("entry order = %v, want %v", got, names)
+	}
+	if peak == 0 || peak > maxParallelEntryFetches {
+		t.Errorf("peak parallel fetches = %d, want 1..%d", peak, maxParallelEntryFetches)
+	}
+}
+
+// TestEntryListLayoutUpdateAndInstall exercises the new-style layout end to
+// end against a local mirror: main.txt is a name list, /entry/<name>.txt holds
+// the entries, FetchAndCache (the work behind `alps more update`) fetches and
+// caches them, and Install (the work behind `alps more install`) runs the
+// entry's command.
+func TestEntryListLayoutUpdateAndInstall(t *testing.T) {
+	t.Setenv("HOME", t.TempDir()) // point the build cache at a temp dir
+	t.Setenv("TERM", "")
+	t.Setenv("ALPS_TEST_NO_SUDO", "1")
+	redirectInstalledFile(t)
+
+	oldCacheDir := cacheDirOverride
+	cacheDirOverride = t.TempDir()
+	t.Cleanup(func() { cacheDirOverride = oldCacheDir })
+
+	marker := filepath.Join(t.TempDir(), "installed.txt")
+	entryText := "[demo-tool]\n" +
+		"desc = Demo entry from entry file\n" +
+		"version = 1.0.0\n" +
+		"arch = x86_64, aarch64\n" +
+		"os = linux\n" +
+		"safety = free\n" +
+		"\n" +
+		"cmd_begin\n" +
+		"echo installed > " + marker + "\n" +
+		"cmd_end\n" +
+		"\n" +
+		"remove_begin\n" +
+		"rm -f " + marker + "\n" +
+		"remove_end\n"
+
+	var cacheHits, entryHits int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/alps-more/main.txt", func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&cacheHits, 1)
+		io.WriteString(w, "# alps-more entry list\ndemo-tool.txt\n")
+	})
+	mux.HandleFunc("/alps-more/entry/demo-tool.txt", func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&entryHits, 1)
+		io.WriteString(w, entryText)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	oldSources := manifestSources
+	manifestSources = []manifestSource{{url: srv.URL + "/alps-more/main.txt", name: "Local test mirror"}}
+	t.Cleanup(func() { manifestSources = oldSources })
+
+	oldAllowed := forgeHostAllowed
+	forgeHostAllowed = func(u string) bool {
+		parsed, err := url.Parse(u)
+		return err == nil && parsed.Host == srv.Listener.Addr().String()
+	}
+	t.Cleanup(func() { forgeHostAllowed = oldAllowed })
+
+	cfg := &config.Config{}
+	if err := FetchAndCache(cfg); err != nil {
+		t.Fatalf("FetchAndCache error: %v", err)
+	}
+	if atomic.LoadInt32(&cacheHits) == 0 || atomic.LoadInt32(&entryHits) == 0 {
+		t.Errorf("test server hits: main.txt=%d entry=%d, want both > 0", cacheHits, entryHits)
+	}
+
+	// The cache holds the combined legacy-format manifest.
+	cached, err := ReadCache()
+	if err != nil {
+		t.Fatalf("ReadCache error: %v", err)
+	}
+	if !strings.Contains(string(cached), "[demo-tool]") || !strings.Contains(string(cached), "Demo entry from entry file") {
+		t.Errorf("cache does not hold the merged entry:\n%s", cached)
+	}
+	if _, err := os.Stat(filepath.Join(cacheDirOverride, "last_sync")); err != nil {
+		t.Errorf("update did not write last_sync: %v", err)
+	}
+
+	// Install from the cached entry.
+	entry, err := Find("demo-tool", cfg)
+	if err != nil {
+		t.Fatalf("Find error: %v", err)
+	}
+	if err := Validate(entry); err != nil {
+		t.Fatalf("Validate error: %v", err)
+	}
+	if err := Install(entry, cfg); err != nil {
+		t.Fatalf("Install error: %v", err)
+	}
+	if _, err := os.ReadFile(marker); err != nil {
+		t.Errorf("install command did not run: %v", err)
+	}
+	if rec, ok := GetInstalled(entry.Name); !ok || rec.Version != "1.0.0" {
+		t.Errorf("installed record = %+v (ok=%v), want version 1.0.0", rec, ok)
+	}
 }

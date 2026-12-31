@@ -656,6 +656,33 @@ Cache expires after 90 days; run `alps more update` to refresh.
 
 ---
 
+## Repo Layout (alps-more)
+
+The official alps-more repo can use the entry-list layout:
+
+- `main.txt` is only a list of entry filenames, one per line:
+  ```
+  foo.txt
+  bar.txt
+  ```
+  Blank lines and `#` comments are ignored. Each line must end in `.txt`.
+  The name before `.txt` must be a valid package name.
+- Each `/entry/<name>.txt` file holds one normal ALPSMORE entry (`[name]`
+  section, fields, `cmd_begin`/`cmd_end`, checksums, ...).
+
+`alps more update` detects the layout:
+
+- If `main.txt` has `[name]` sections, it is parsed as the old full manifest.
+- If it is a filename list, alps fetches every `/entry/<name>.txt` from the
+  same mirror (in parallel, up to 8 at a time) and caches the combined
+  manifest locally. All other commands read that cache as before.
+
+Errors (bad list line, duplicate name, missing entry file, entry file without
+its matching `[name]` section first, or with more than one entry) stop the
+update and leave the old cache intact.
+
+---
+
 ## Publishing
 
 **Option 1:** Submit PR to [adrianpriza-ai/alps-more](https://github.com/adrianpriza-ai/alps-more)

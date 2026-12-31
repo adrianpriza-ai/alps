@@ -1,6 +1,7 @@
 package more
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/adrianpriza-ai/alps/config"
@@ -84,8 +86,20 @@ var defaultServers = []string{
 // Security: Removed branch fallbacks - require explicit branch specification
 // to prevent reliance on mutable references like HEAD, main, master
 
-func getCacheFile() string    { return filepath.Join(platform.CacheDir(), "main.txt") }
-func getLastSyncFile() string { return filepath.Join(platform.CacheDir(), "last_sync") }
+// cacheDirOverride redirects the index cache dir to another path.
+// It exists for tests, which point the cache at a temp dir so they never touch
+// (or need privileges for) the real /var/cache/alps/more.
+var cacheDirOverride string
+
+func cacheDir() string {
+	if cacheDirOverride != "" {
+		return cacheDirOverride
+	}
+	return platform.CacheDir()
+}
+
+func getCacheFile() string    { return filepath.Join(cacheDir(), "main.txt") }
+func getLastSyncFile() string { return filepath.Join(cacheDir(), "last_sync") }
 
 // installedFileOverride redirects the installed state file to another path.
 // It exists for tests, which point state at a temp dir so they never touch
@@ -104,7 +118,12 @@ func getInstalledFile() string {
 // hardcoding sudo — the runner respects platform-specific privilege policies
 // (e.g. no escalation on Termux, sudo/doas/pkexec on Linux).
 func ensureCacheDir() error {
-	dir := platform.CacheDir()
+	dir := cacheDir()
+	if cacheDirOverride != "" {
+		// A test redirected the cache into a temp dir; create it directly
+		// instead of escalating to create the real cache dir.
+		return os.MkdirAll(dir, 0755)
+	}
 	r := runner.NewDefaultRunner(false)
 	cmd := runner.BuildCommand("mkdir", "-p", dir).WithPrivilege()
 	return r.Run(context.Background(), cmd)
@@ -141,9 +160,9 @@ func ensureLibDir() error {
 // escalation instead of hardcoded `sudo`.
 func writeCacheFile(path string, data []byte) error {
 	// Termux and macOS keep state in user-owned directories. A redirected
-	// installed state path (installedFileOverride, tests) is a temp dir owned
-	// by the current user as well — all three can write directly.
-	if platform.IsTermux() || platform.IsMacOS() || installedFileOverride != "" {
+	// state or cache path (installedFileOverride, cacheDirOverride, tests) is a
+	// temp dir owned by the current user as well — all can write directly.
+	if platform.IsTermux() || platform.IsMacOS() || installedFileOverride != "" || cacheDirOverride != "" {
 		return writeFileDurable(path, data, 0644)
 	}
 
@@ -257,39 +276,182 @@ func isCacheValid() bool {
 
 // fetchResult holds download outcome.
 type fetchResult struct {
-	data []byte
-	src  string
-	err  error
+	data    []byte
+	src     string
+	baseURL string
+	err     error
+}
+
+// manifestSource is one main.txt mirror tried by fetchRace.
+type manifestSource struct {
+	url  string
+	name string
+}
+
+// manifestSources are the main.txt mirrors. fetchRace takes the first valid
+// response. It is a variable so tests can point the client at a local server.
+var manifestSources = []manifestSource{
+	{primaryURL, "GitHub Pages"},
+	{fallbackURL, "Codeberg Pages"},
 }
 
 // fetchRace gets data from fastest mirror.
-func fetchRace() (data []byte, src string, err error) {
-	sources := []struct{ url, name string }{
-		{primaryURL, "GitHub Pages"},
-		{fallbackURL, "Codeberg Pages"},
-	}
-
-	ch := make(chan fetchResult, len(sources))
-	for _, s := range sources {
+func fetchRace() (data []byte, src string, baseURL string, err error) {
+	ch := make(chan fetchResult, len(manifestSources))
+	for _, s := range manifestSources {
 		go func(url, name string) {
 			d, e := downloadOnce(url)
-			ch <- fetchResult{d, name, e}
+			ch <- fetchResult{d, name, indexBaseURL(url), e}
 		}(s.url, s.name)
 	}
 
 	var lastErr error
-	for range sources {
+	for range manifestSources {
 		r := <-ch
 		if r.err != nil {
 			lastErr = r.err
 			continue
 		}
-		if hasValidEntries(r.data) {
-			return r.data, r.src, nil
+		if manifestContentValid(r.data) {
+			return r.data, r.src, r.baseURL, nil
 		}
 		lastErr = fmt.Errorf("invalid content from %s", r.src)
 	}
-	return nil, "", fmt.Errorf("all sources failed: %w", lastErr)
+	return nil, "", "", fmt.Errorf("all sources failed: %w", lastErr)
+}
+
+// indexBaseURL turns a mirror's main.txt URL into the base URL of its index
+// directory, used to resolve /entry/<name>.txt files.
+func indexBaseURL(mainURL string) string {
+	if idx := strings.LastIndex(mainURL, "/"); idx >= 0 {
+		return mainURL[:idx+1]
+	}
+	return mainURL
+}
+
+// manifestContentValid reports whether data is either a legacy manifest
+// (sections with [name] headers) or a new-style entry list (names with .txt).
+func manifestContentValid(data []byte) bool {
+	if hasValidEntries(data) {
+		return true
+	}
+	names, err := parseEntryList(data)
+	return err == nil && len(names) > 0
+}
+
+// parseEntryList parses the new-style main.txt: one entry filename per line,
+// e.g. "foo.txt". Blank lines and # comments are ignored. Each filename must
+// end in .txt and its package name must pass ValidatePkgName so a crafted list
+// cannot escape the /entry/ directory or forge a section name.
+func parseEntryList(data []byte) ([]string, error) {
+	var names []string
+	seen := make(map[string]bool)
+	for _, raw := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if !strings.HasSuffix(line, ".txt") {
+			return nil, fmt.Errorf("invalid entry list line %q: want a name ending in .txt", line)
+		}
+		name := strings.TrimSuffix(line, ".txt")
+		if err := platform.ValidatePkgName(name); err != nil {
+			return nil, fmt.Errorf("invalid entry name %q: %w", name, err)
+		}
+		if seen[name] {
+			return nil, fmt.Errorf("duplicate entry %q in entry list", name)
+		}
+		seen[name] = true
+		names = append(names, name)
+	}
+	return names, nil
+}
+
+// maxParallelEntryFetches caps how many /entry/<name>.txt files are fetched
+// at the same time, so a long entry list does not open too many connections.
+const maxParallelEntryFetches = 8
+
+// buildManifestFromEntryList downloads each listed /entry/<name>.txt with a
+// bounded number of parallel fetches and combines them into one legacy-format
+// manifest, so the rest of the package keeps reading the cache unchanged. Any
+// failed fetch or invalid entry fails the whole build, and results are
+// validated in list order so the error is deterministic.
+func buildManifestFromEntryList(baseURL string, names []string, fetch func(string) ([]byte, error)) ([]byte, error) {
+	if len(names) == 0 {
+		return nil, fmt.Errorf("entry list is empty")
+	}
+	base := strings.TrimRight(baseURL, "/")
+	urls := make([]string, len(names))
+	for i, name := range names {
+		urls[i] = base + "/entry/" + name + ".txt"
+	}
+
+	type entryResult struct {
+		data []byte
+		err  error
+	}
+	results := make([]entryResult, len(names))
+	workers := maxParallelEntryFetches
+	if len(names) < workers {
+		workers = len(names)
+	}
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				data, err := fetch(urls[i])
+				results[i] = entryResult{data: data, err: err}
+			}
+		}()
+	}
+	for i := range names {
+		jobs <- i
+	}
+	close(jobs)
+	wg.Wait()
+
+	var combined strings.Builder
+	for i, name := range names {
+		data, err := results[i].data, results[i].err
+		if err != nil {
+			return nil, fmt.Errorf("failed to fetch entry %q: %w", name, err)
+		}
+		if err := validateEntryFile(name, urls[i], data); err != nil {
+			return nil, err
+		}
+		combined.Write(bytes.TrimRight(data, "\r\n"))
+		combined.WriteByte('\n')
+	}
+	return []byte(combined.String()), nil
+}
+
+// validateEntryFile checks that an entry file holds exactly one entry and that
+// its first meaningful line is the [name] section for its list name. Without
+// this, a stray line or a second section would be spliced next to a neighbor
+// entry when the files are joined into the cached manifest.
+func validateEntryFile(name, url string, data []byte) error {
+	entries, err := Parse(data)
+	if err != nil {
+		return fmt.Errorf("invalid entry %q: %w", name, err)
+	}
+	if len(entries) != 1 || entries[name] == nil {
+		return fmt.Errorf("entry file %q must define only [%s]", url, name)
+	}
+	header := "[" + name + "]"
+	for _, raw := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if line != header {
+			return fmt.Errorf("entry file %q must start with [%s]", url, name)
+		}
+		break
+	}
+	return nil
 }
 
 // serverURLAllowed reports whether a manifest-declared mirror may be probed.
@@ -344,9 +506,21 @@ func resolveServer(servers []string) (string, error) {
 
 // FetchAndCache downloads and caches main.txt.
 func FetchAndCache(cfg *config.Config) error {
-	content, src, err := fetchRace()
+	content, src, baseURL, err := fetchRace()
 	if err != nil {
 		return fmt.Errorf("failed to fetch repo: %w", err)
+	}
+
+	if !hasValidEntries(content) {
+		// New-style layout: main.txt is a list of /entry/<name>.txt files.
+		names, listErr := parseEntryList(content)
+		if listErr != nil {
+			return fmt.Errorf("downloaded content is empty or invalid — cache not updated: %w", listErr)
+		}
+		content, err = buildManifestFromEntryList(baseURL, names, downloadOnce)
+		if err != nil {
+			return fmt.Errorf("failed to fetch entry files: %w", err)
+		}
 	}
 
 	if !hasValidEntries(content) {
@@ -485,13 +659,17 @@ func isSafeDownloadURL(rawURL string) bool {
 	return true
 }
 
+// forgeHostAllowed gates manifest and entry fetches to the approved HTTPS
+// forges. It is a variable so tests can admit a local test server.
+var forgeHostAllowed = isForgeHost
+
 func downloadOnce(rawURL string) ([]byte, error) {
 	return downloadOnceWithSizeLimit(rawURL, maxManifestSize)
 }
 
 func downloadOnceWithSizeLimit(rawURL string, maxSize int64) ([]byte, error) {
 	return fetchBytes(rawURL, downloadTimeout, maxSize, func(u string) error {
-		if !isForgeHost(u) {
+		if !forgeHostAllowed(u) {
 			return fmt.Errorf("ALPSMORE fetch: disallowed host/scheme: %s", u)
 		}
 		return nil
