@@ -33,22 +33,29 @@ func Parse(data []byte) (map[string]*Entry, error) {
 		}
 
 		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
-			if inSumsBlock {
-				return nil, fmt.Errorf("unclosed sha256sums block in [%s] (missing sha256sums_end before next section)", current.Name)
-			}
-			if current != nil {
-				resolveEntry(entries, current)
-			}
 			name := line[1 : len(line)-1]
-			// Section names flow into shell completion word lists and into
-			// shell command lines as {PKGNAME}; reject anything outside the
-			// package-name charset so a crafted index cannot inject content.
-			if err := platform.ValidatePkgName(name); err != nil {
-				return nil, fmt.Errorf("invalid section name %q: %w", name, err)
+			nameErr := platform.ValidatePkgName(name)
+			// Inside a command block, a bracketed line whose content is not a
+			// package name is a shell test such as "[ -f /etc/foo.conf ]", not
+			// a section header. Outside one it stays an invalid section name.
+			inCommandBlock := inCmd || inRemove || inUpgrade || inPurge
+			if nameErr == nil || !inCommandBlock {
+				if inSumsBlock {
+					return nil, fmt.Errorf("unclosed sha256sums block in [%s] (missing sha256sums_end before next section)", current.Name)
+				}
+				if current != nil {
+					resolveEntry(entries, current)
+				}
+				// Section names flow into shell completion word lists and into
+				// shell command lines as {PKGNAME}; reject anything outside the
+				// package-name charset so a crafted index cannot inject content.
+				if nameErr != nil {
+					return nil, fmt.Errorf("invalid section name %q: %w", name, nameErr)
+				}
+				current = &Entry{Name: name, Safety: "strict"} // default to strict mode
+				inCmd, inRemove, inUpgrade, inPurge, inSums, inSumsBlock = false, false, false, false, false, false
+				continue
 			}
-			current = &Entry{Name: name, Safety: "strict"} // default to strict mode
-			inCmd, inRemove, inUpgrade, inPurge, inSums, inSumsBlock = false, false, false, false, false, false
-			continue
 		}
 
 		if current == nil {

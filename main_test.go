@@ -375,6 +375,74 @@ func TestBuildLocalAPKBUILDReviewShowsContents(t *testing.T) {
 	}
 }
 
+func TestCommandAnnouncementsSanitizeTerminalControls(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test helper uses a Unix executable")
+	}
+
+	// OSC 52 sequence (clipboard hijack) followed by a benign filename:
+	// ESC and BEL must not reach the terminal, only printable text.
+	malicious := "\x1b]52;c;cGF5bG9hZA==\x07evil.pkg.tar.zst"
+	cfg := *config.LoadCached()
+	// Drop the configured ANSI colors so the captured output has no ESC of
+	// its own and any control byte must come from the untrusted argument.
+	cfg.Style.ColorPrimary = ""
+	cfg.Style.ColorSuccess = ""
+	cfg.Style.ColorWarning = ""
+	cfg.Style.ColorError = ""
+	cfg.Style.ColorInfo = ""
+	cfg.Style.ColorDim = ""
+	cfg.Style.ColorReset = ""
+	cfg.Style.ColorBold = ""
+
+	for name, announce := range map[string]func() string{
+		"announceCommand": func() string {
+			return captureStdout(t, func() {
+				announceCommand(&cfg, "install", "pacman", "-U", malicious)
+			})
+		},
+		"announceExtra": func() string {
+			return captureStdout(t, func() {
+				announceExtra(&cfg, "snap", "install", pack.Flags{}, malicious)
+			})
+		},
+		"runLocalCommand dry-run": func() string {
+			return captureStdout(t, func() {
+				runLocalCommand("install", []string{"dpkg", "-i", malicious}, false, pack.Flags{DryRun: true}, &cfg)
+			})
+		},
+	} {
+		out := announce()
+		if strings.ContainsAny(out, "\x1b\x07") {
+			t.Errorf("%s emitted terminal control bytes: %q", name, out)
+		}
+		if !strings.Contains(out, "evil.pkg.tar.zst") {
+			t.Errorf("%s output = %q, want visible package name", name, out)
+		}
+	}
+
+	// The announced command must be display-only: the subprocess still gets
+	// the original, unmodified argument.
+	argvFile := filepath.Join(t.TempDir(), "argv")
+	t.Setenv("ALPS_TEST_ARGV", argvFile)
+	stubDir := t.TempDir()
+	writeArgvStub(t, stubDir, "fake-installer")
+	stub := filepath.Join(stubDir, "fake-installer")
+
+	out := captureStdout(t, func() {
+		if !runLocalCommand("install", []string{stub, malicious}, false, pack.Flags{}, &cfg) {
+			t.Fatal("runLocalCommand failed")
+		}
+	})
+	if strings.ContainsAny(out, "\x1b\x07") {
+		t.Errorf("runLocalCommand announcement emitted terminal control bytes: %q", out)
+	}
+	wantArgv := []string{malicious}
+	if got := readArgvStub(t, argvFile); !slices.Equal(got, wantArgv) {
+		t.Errorf("subprocess argv = %q, want unmodified %q", got, wantArgv)
+	}
+}
+
 func TestPacmanWithAURFallbackLocalPKGBUILD(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "PKGBUILD"), []byte("pkgname=foo\n"), 0o644); err != nil {

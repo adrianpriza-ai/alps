@@ -542,7 +542,7 @@ func runLocalCommand(verb string, args []string, useSudo bool, f pack.Flags, cfg
 	if useSudo && platform.IsTermux() {
 		useSudo = false
 	}
-	display := strings.Join(args, " ")
+	display := ui.SanitizeRemote(strings.Join(args, " "))
 	if f.DryRun {
 		prefix := ""
 		if useSudo {

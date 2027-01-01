@@ -4,11 +4,15 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
+
+	"github.com/adrianpriza-ai/alps/config"
 )
 
 // testServerTransport routes requests through the given test server URL,
@@ -380,6 +384,42 @@ func TestFetchRPCLimitedBody(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "exceeds") {
 		t.Errorf("expected size-limit error, got: %v", err)
+	}
+}
+
+// --- announceCommand ---
+
+func TestAnnounceCommandSanitizesTerminalControls(t *testing.T) {
+	cfg := config.LoadCached()
+	origStyle := cfg.Style
+	t.Cleanup(func() { cfg.Style = origStyle })
+	cfg.Style.ColorInfo = ""
+	cfg.Style.ColorDim = ""
+	cfg.Style.ColorReset = ""
+
+	malicious := "\x1b]52;c;cGF5bG9hZA==\x07evil.pkg.tar.zst"
+	old := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	announceCommand("install", "pacman", "-U", malicious)
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = old
+	out, err := io.ReadAll(r)
+	r.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(out)
+	if strings.ContainsAny(s, "\x1b\x07") {
+		t.Errorf("announceCommand emitted terminal control bytes: %q", s)
+	}
+	if !strings.Contains(s, "evil.pkg.tar.zst") {
+		t.Errorf("announceCommand output = %q, want visible package name", s)
 	}
 }
 

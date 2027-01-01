@@ -1,6 +1,8 @@
 package more
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -670,6 +672,13 @@ func TestIndexBaseURL(t *testing.T) {
 	if got, want := indexBaseURL(fallbackURL), "https://moreland.codeberg.page/alps-more/"; got != want {
 		t.Errorf("indexBaseURL(fallbackURL) = %q, want %q", got, want)
 	}
+	// Slashes in the query or fragment must not be treated as path separators.
+	if got, want := indexBaseURL("https://example.test/alps-more/main.txt?ref=feature/a/b#frag/c"), "https://example.test/alps-more/"; got != want {
+		t.Errorf("indexBaseURL with query/fragment = %q, want %q", got, want)
+	}
+	if got, want := indexBaseURL("https://example.test/main.txt?next=/alps-more/main.txt"), "https://example.test/"; got != want {
+		t.Errorf("indexBaseURL with slash in query = %q, want %q", got, want)
+	}
 }
 
 func TestBuildManifestFromEntryList(t *testing.T) {
@@ -677,7 +686,7 @@ func TestBuildManifestFromEntryList(t *testing.T) {
 		"https://example.test/alps-more/entry/foo.txt": []byte("[foo]\ndesc=Foo\ncmd_begin\n  echo foo\ncmd_end\n"),
 		"https://example.test/alps-more/entry/bar.txt": []byte("[bar]\ndesc=Bar\ncmd_begin\n  echo bar\ncmd_end\n"),
 	}
-	fetch := func(u string) ([]byte, error) {
+	fetch := func(_ context.Context, u string, _ int64) ([]byte, error) {
 		d, ok := files[u]
 		if !ok {
 			return nil, fmt.Errorf("not found: %s", u)
@@ -703,7 +712,7 @@ func TestBuildManifestFromEntryList(t *testing.T) {
 	}
 
 	// Entry file whose [name] does not match its list name fails.
-	mismatch := func(u string) ([]byte, error) {
+	mismatch := func(context.Context, string, int64) ([]byte, error) {
 		return []byte("[other]\ndesc=Other\n"), nil
 	}
 	if _, err := buildManifestFromEntryList("https://example.test/alps-more/", []string{"foo"}, mismatch); err == nil {
@@ -717,7 +726,7 @@ func TestBuildManifestFromEntryList(t *testing.T) {
 		"leading junk":      "junk=1\n[foo]\ndesc=Foo\n",
 	} {
 		body := []byte(body)
-		bad := func(string) ([]byte, error) { return body, nil }
+		bad := func(context.Context, string, int64) ([]byte, error) { return body, nil }
 		if _, err := buildManifestFromEntryList("https://example.test/alps-more/", []string{"foo"}, bad); err == nil {
 			t.Errorf("expected error for entry file with %s", name)
 		}
@@ -730,7 +739,7 @@ func TestBuildManifestFromEntryListParallel(t *testing.T) {
 	var names []string
 	var mu sync.Mutex
 	active, peak := 0, 0
-	fetch := func(u string) ([]byte, error) {
+	fetch := func(_ context.Context, u string, _ int64) ([]byte, error) {
 		mu.Lock()
 		active++
 		if active > peak {
@@ -836,6 +845,283 @@ func TestEntryListLayoutFallsBackToOtherMirror(t *testing.T) {
 	}
 	if atomic.LoadInt32(&mirror1Entry) == 0 || atomic.LoadInt32(&mirror2Entry) == 0 {
 		t.Errorf("entry hits: mirror1=%d mirror2=%d, want both > 0", mirror1Entry, mirror2Entry)
+	}
+}
+
+// TestEntryListLayoutFollowsMainTxtRedirect verifies that entry files are
+// fetched relative to the final main.txt URL after redirects, not the
+// requested mirror URL.
+func TestEntryListLayoutFollowsMainTxtRedirect(t *testing.T) {
+	t.Setenv("TERM", "")
+
+	oldCacheDir := cacheDirOverride
+	cacheDirOverride = t.TempDir()
+	t.Cleanup(func() { cacheDirOverride = oldCacheDir })
+
+	var entryHits int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/old/main.txt", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/new/mirror/main.txt", http.StatusFound)
+	})
+	mux.HandleFunc("/new/mirror/main.txt", func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "demo-tool.txt\n")
+	})
+	mux.HandleFunc("/new/mirror/entry/demo-tool.txt", func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&entryHits, 1)
+		io.WriteString(w, "[demo-tool]\ndesc=After redirect\ncmd_begin\necho hi\ncmd_end\n")
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	oldSources := manifestSources
+	manifestSources = []manifestSource{{url: srv.URL + "/old/main.txt", name: "Redirecting mirror"}}
+	t.Cleanup(func() { manifestSources = oldSources })
+
+	oldAllowed := forgeHostAllowed
+	forgeHostAllowed = func(u string) bool {
+		parsed, err := url.Parse(u)
+		return err == nil && parsed.Host == srv.Listener.Addr().String()
+	}
+	t.Cleanup(func() { forgeHostAllowed = oldAllowed })
+
+	if err := FetchAndCache(&config.Config{}); err != nil {
+		t.Fatalf("FetchAndCache error: %v", err)
+	}
+	cached, err := ReadCache()
+	if err != nil {
+		t.Fatalf("ReadCache error: %v", err)
+	}
+	if !strings.Contains(string(cached), "After redirect") {
+		t.Errorf("cache did not hold the redirected mirror entry:\n%s", cached)
+	}
+	if atomic.LoadInt32(&entryHits) == 0 {
+		t.Error("entry file was not fetched from the redirected base URL")
+	}
+}
+
+func TestParseEntryListRejectsTooManyEntries(t *testing.T) {
+	var b strings.Builder
+	for i := 0; i <= maxEntryListEntries; i++ {
+		fmt.Fprintf(&b, "pkg%d.txt\n", i)
+	}
+	if _, err := parseEntryList([]byte(b.String())); err == nil {
+		t.Error("parseEntryList accepted more than maxEntryListEntries entries")
+	}
+}
+
+func TestBuildManifestFromEntryListRejectsOversizedManifest(t *testing.T) {
+	body := []byte("[foo]\n" + strings.Repeat("# x\n", maxManifestSize/4+1))
+	fetch := func(context.Context, string, int64) ([]byte, error) { return body, nil }
+	if _, err := buildManifestFromEntryList("https://example.test/alps-more", []string{"foo"}, fetch); err == nil {
+		t.Error("buildManifestFromEntryList accepted a merged manifest over maxManifestSize")
+	}
+}
+
+// TestValidateEntryFileWithBracketedShellCommand verifies that shell tests
+// inside cmd_begin (which also start with "[" and end with "]") are not
+// mistaken for additional [name] sections.
+func TestValidateEntryFileWithBracketedShellCommand(t *testing.T) {
+	body := []byte("[shell-test]\ndesc=Shell test\ncmd_begin\n" +
+		"if [ -f /etc/foo.conf ]; then echo found; fi\n" +
+		"[ -f /etc/bar.conf ] || echo missing\n" +
+		"[ -f /etc/baz.conf ]\n" +
+		"cmd_end\n")
+	if err := validateEntryFile("shell-test", "https://example.test/entry/shell-test.txt", body); err != nil {
+		t.Fatalf("validateEntryFile rejected a shell test inside cmd_begin: %v", err)
+	}
+	fetch := func(context.Context, string, int64) ([]byte, error) { return body, nil }
+	combined, err := buildManifestFromEntryList("https://example.test/alps-more", []string{"shell-test"}, fetch)
+	if err != nil {
+		t.Fatalf("buildManifestFromEntryList rejected a shell test inside cmd_begin: %v", err)
+	}
+	entries, err := Parse(combined)
+	if err != nil || len(entries) != 1 || entries["shell-test"] == nil {
+		t.Errorf("combined manifest = %q, entries = %v, err = %v", combined, entries, err)
+	}
+}
+
+// TestBuildManifestFromEntryListEnforcesCumulativeSizeCap verifies that the
+// shared byte budget bounds the total fetched across multiple entries, not
+// just one oversized entry, and stops dispatching once it is exhausted.
+func TestBuildManifestFromEntryListEnforcesCumulativeSizeCap(t *testing.T) {
+	const count = maxParallelEntryFetches + 1
+	const entrySize = maxManifestSize / maxParallelEntryFetches
+	names := make([]string, count)
+	for i := range names {
+		names[i] = fmt.Sprintf("pkg%d", i)
+	}
+	bodyFor := func(name string) []byte {
+		header := "[" + name + "]\n"
+		return []byte(header + strings.Repeat("#", entrySize-len(header)-1) + "\n")
+	}
+
+	var downloaded, calls atomic.Int64
+	fetch := func(_ context.Context, u string, maxSize int64) ([]byte, error) {
+		calls.Add(1)
+		name := strings.TrimSuffix(path.Base(u), ".txt")
+		body := bodyFor(name)
+		if int64(len(body)) > maxSize {
+			return nil, fmt.Errorf("response too large from %s (exceeds %d bytes)", u, maxSize)
+		}
+		downloaded.Add(int64(len(body)))
+		return body, nil
+	}
+
+	_, err := buildManifestFromEntryList("https://example.test/alps-more", names, fetch)
+	if err == nil {
+		t.Fatal("buildManifestFromEntryList accepted a merged manifest over maxManifestSize")
+	}
+	if got := downloaded.Load(); got < 2*entrySize || got > maxManifestSize {
+		t.Errorf("downloaded = %d bytes, want between %d and %d", got, 2*entrySize, maxManifestSize)
+	}
+	if got := calls.Load(); got >= int64(count) {
+		t.Errorf("fetch calls = %d, should have stopped dispatching before entry %d", got, count)
+	}
+}
+
+// TestBuildManifestFromEntryListMergeDeadline verifies that a slow mirror
+// cannot stall the whole merge past its overall deadline.
+func TestBuildManifestFromEntryListMergeDeadline(t *testing.T) {
+	oldDeadline := mergeDeadline
+	mergeDeadline = 50 * time.Millisecond
+	t.Cleanup(func() { mergeDeadline = oldDeadline })
+
+	fetch := func(ctx context.Context, _ string, _ int64) ([]byte, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	start := time.Now()
+	_, err := buildManifestFromEntryList("https://example.test/alps-more", []string{"foo", "bar"}, fetch)
+	if err == nil {
+		t.Fatal("expected buildManifestFromEntryList to fail at the merge deadline")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("error = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("merge took %v, should have aborted at the deadline", elapsed)
+	}
+}
+
+// TestFetchAndCacheKeepsExistingCacheOnEntryListFailure verifies that a valid
+// cache survives an update where every mirror fails to resolve the entry list.
+func TestFetchAndCacheKeepsExistingCacheOnEntryListFailure(t *testing.T) {
+	t.Setenv("TERM", "")
+
+	oldCacheDir := cacheDirOverride
+	cacheDirOverride = t.TempDir()
+	t.Cleanup(func() { cacheDirOverride = oldCacheDir })
+
+	const existing = "[demo-tool]\ndesc=Existing cached entry\ncmd_begin\necho hi\ncmd_end\n"
+	if err := os.WriteFile(getCacheFile(), []byte(existing), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(getLastSyncFile(), []byte("2026-01-01T00:00:00Z"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	mux := http.NewServeMux()
+	for _, mirror := range []string{"m1", "m2"} {
+		mirror := mirror
+		mux.HandleFunc("/"+mirror+"/main.txt", func(w http.ResponseWriter, r *http.Request) {
+			io.WriteString(w, "demo-tool.txt\n")
+		})
+		mux.HandleFunc("/"+mirror+"/entry/", func(w http.ResponseWriter, r *http.Request) {
+			http.NotFound(w, r)
+		})
+	}
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	oldSources := manifestSources
+	manifestSources = []manifestSource{
+		{url: srv.URL + "/m1/main.txt", name: "Mirror 1"},
+		{url: srv.URL + "/m2/main.txt", name: "Mirror 2"},
+	}
+	t.Cleanup(func() { manifestSources = oldSources })
+
+	oldAllowed := forgeHostAllowed
+	forgeHostAllowed = func(u string) bool {
+		parsed, err := url.Parse(u)
+		return err == nil && parsed.Host == srv.Listener.Addr().String()
+	}
+	t.Cleanup(func() { forgeHostAllowed = oldAllowed })
+
+	if err := FetchAndCache(&config.Config{}); err == nil {
+		t.Fatal("expected FetchAndCache to fail when every mirror's entry list cannot be resolved")
+	}
+	got, err := os.ReadFile(getCacheFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != existing {
+		t.Errorf("cache changed after failed update:\n%s", got)
+	}
+	ts, err := os.ReadFile(getLastSyncFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(ts) != "2026-01-01T00:00:00Z" {
+		t.Errorf("last_sync changed after failed update: %q", ts)
+	}
+	if cached, err := ReadCache(); err != nil || string(cached) != existing {
+		t.Errorf("ReadCache = %q, %v; want the existing cache intact", cached, err)
+	}
+}
+
+// TestFetchAndCacheRejectsDisallowedMainTxtRedirect verifies that a redirect
+// to a disallowed scheme or host fails the update without touching the cache.
+func TestFetchAndCacheRejectsDisallowedMainTxtRedirect(t *testing.T) {
+	t.Setenv("TERM", "")
+
+	oldCacheDir := cacheDirOverride
+	cacheDirOverride = t.TempDir()
+	t.Cleanup(func() { cacheDirOverride = oldCacheDir })
+
+	const existing = "[demo-tool]\ndesc=Existing cached entry\ncmd_begin\necho hi\ncmd_end\n"
+	if err := os.WriteFile(getCacheFile(), []byte(existing), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(getLastSyncFile(), []byte("2026-01-01T00:00:00Z"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct{ name, target string }{
+		{"plaintext scheme", "http://127.0.0.1:1/evil/main.txt"},
+		{"disallowed host", "https://evil.example.org/alps-more/main.txt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, tc.target, http.StatusFound)
+			}))
+			defer srv.Close()
+
+			oldSources := manifestSources
+			manifestSources = []manifestSource{{url: srv.URL + "/main.txt", name: "Redirecting mirror"}}
+			t.Cleanup(func() { manifestSources = oldSources })
+
+			oldAllowed := forgeHostAllowed
+			forgeHostAllowed = func(u string) bool {
+				parsed, err := url.Parse(u)
+				return err == nil && parsed.Host == srv.Listener.Addr().String()
+			}
+			t.Cleanup(func() { forgeHostAllowed = oldAllowed })
+
+			err := FetchAndCache(&config.Config{})
+			if err == nil {
+				t.Fatal("expected FetchAndCache to reject the disallowed redirect")
+			}
+			if !strings.Contains(err.Error(), "redirect to disallowed URL") {
+				t.Errorf("error = %v, want redirect to disallowed URL", err)
+			}
+			got, err := os.ReadFile(getCacheFile())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != existing {
+				t.Errorf("cache updated despite failed redirect:\n%s", got)
+			}
+		})
 	}
 }
 

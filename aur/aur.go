@@ -400,7 +400,7 @@ func EditorIsSafe(editor string) bool {
 // runs, so its output does not appear without context.
 func announceCommand(verb string, args ...string) {
 	cfg := config.LoadCached()
-	ui.Msgf(cfg, ui.LevelInfo, "%s %s(%s)%s", verb, cfg.Style.ColorDim, strings.Join(args, " "), cfg.Style.ColorReset)
+	ui.Msgf(cfg, ui.LevelInfo, "%s %s(%s)%s", verb, cfg.Style.ColorDim, ui.SanitizeRemote(strings.Join(args, " ")), cfg.Style.ColorReset)
 	fmt.Println()
 }
 

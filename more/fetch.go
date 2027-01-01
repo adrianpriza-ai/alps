@@ -3,6 +3,7 @@ package more
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -48,8 +49,9 @@ const (
 
 // serverProbeClient performs the HEAD reachability probes for resolveServer.
 // It is a package-level variable so tests can substitute a client that
-// records response-body closes. The redirect policy re-validates every hop,
-// so a mirror cannot bounce a probe to a non-HTTPS or internal endpoint.
+// records response-body closes. The redirect policy re-validates every hop
+// against isSafeDownloadURL, so a mirror cannot bounce a probe to a non-HTTPS
+// endpoint.
 var serverProbeClient = newRedirectSafeClient(serverTimeout, func(u string) error {
 	if !isSafeDownloadURL(u) {
 		return fmt.Errorf("server probe requires HTTPS: %s", u)
@@ -301,8 +303,8 @@ func fetchRace() (data []byte, src string, baseURL string, sourceURL string, err
 	ch := make(chan fetchResult, len(manifestSources))
 	for _, s := range manifestSources {
 		go func(url, name string) {
-			d, e := downloadOnce(url)
-			ch <- fetchResult{d, name, indexBaseURL(url), url, e}
+			d, finalURL, e := downloadOnceWithURL(url)
+			ch <- fetchResult{d, name, indexBaseURL(finalURL), url, e}
 		}(s.url, s.name)
 	}
 
@@ -322,12 +324,23 @@ func fetchRace() (data []byte, src string, baseURL string, sourceURL string, err
 }
 
 // indexBaseURL turns a mirror's main.txt URL into the base URL of its index
-// directory, used to resolve /entry/<name>.txt files.
+// directory, used to resolve /entry/<name>.txt files. Only the path is
+// trimmed; query and fragment (which may contain slashes) are dropped.
 func indexBaseURL(mainURL string) string {
-	if idx := strings.LastIndex(mainURL, "/"); idx >= 0 {
-		return mainURL[:idx+1]
+	u, err := url.Parse(mainURL)
+	if err != nil {
+		return mainURL
 	}
-	return mainURL
+	if idx := strings.LastIndex(u.Path, "/"); idx >= 0 {
+		u.Path = u.Path[:idx+1]
+	} else {
+		u.Path = "/"
+	}
+	u.RawPath = ""
+	u.RawQuery = ""
+	u.Fragment = ""
+	u.RawFragment = ""
+	return u.String()
 }
 
 // manifestContentValid reports whether data is either a legacy manifest
@@ -339,6 +352,14 @@ func manifestContentValid(data []byte) bool {
 	names, err := parseEntryList(data)
 	return err == nil && len(names) > 0
 }
+
+// maxEntryListEntries caps how many entries one main.txt list may name.
+const maxEntryListEntries = 1000
+
+// mergeDeadline caps the total wall time spent fetching all entry files of an
+// entry-list manifest, even though each request has its own shorter timeout.
+// It is a variable so tests can shorten it.
+var mergeDeadline = 60 * time.Second
 
 // parseEntryList parses the new-style main.txt: one entry filename per line,
 // e.g. "foo.txt". Blank lines and # comments are ignored. Each filename must
@@ -364,6 +385,9 @@ func parseEntryList(data []byte) ([]string, error) {
 		}
 		seen[name] = true
 		names = append(names, name)
+		if len(names) > maxEntryListEntries {
+			return nil, fmt.Errorf("entry list has more than %d entries", maxEntryListEntries)
+		}
 	}
 	return names, nil
 }
@@ -372,12 +396,47 @@ func parseEntryList(data []byte) ([]string, error) {
 // at the same time, so a long entry list does not open too many connections.
 const maxParallelEntryFetches = 8
 
+// fetchBudget bounds the bytes downloaded across all entry fetches of one
+// merge to maxManifestSize. Each in-flight fetch reserves a share before
+// fetching and releases the unused share afterwards, so concurrent workers
+// cannot each be handed the same full remaining limit.
+type fetchBudget struct {
+	mu     sync.Mutex
+	used   int64
+	active int64
+	slots  int64
+}
+
+func (b *fetchBudget) reserve() (int64, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	remaining := int64(maxManifestSize) - b.used - b.active
+	if remaining <= 0 {
+		return 0, false
+	}
+	share := int64(maxManifestSize) / b.slots
+	if share > remaining {
+		share = remaining
+	}
+	b.active += share
+	return share, true
+}
+
+func (b *fetchBudget) release(reserved, downloaded int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.active -= reserved
+	b.used += downloaded
+}
+
 // buildManifestFromEntryList downloads each listed /entry/<name>.txt with a
 // bounded number of parallel fetches and combines them into one legacy-format
-// manifest, so the rest of the package keeps reading the cache unchanged. Any
-// failed fetch or invalid entry fails the whole build, and results are
-// validated in list order so the error is deterministic.
-func buildManifestFromEntryList(baseURL string, names []string, fetch func(string) ([]byte, error)) ([]byte, error) {
+// manifest, so the rest of the package keeps reading the cache unchanged. All
+// fetches share a maxManifestSize byte budget and an overall deadline; the
+// first error or budget exhaustion stops dispatch. Any failed fetch or invalid
+// entry fails the whole build, and results are validated in list order so the
+// error is deterministic.
+func buildManifestFromEntryList(baseURL string, names []string, fetch func(context.Context, string, int64) ([]byte, error)) ([]byte, error) {
 	if len(names) == 0 {
 		return nil, fmt.Errorf("entry list is empty")
 	}
@@ -387,15 +446,40 @@ func buildManifestFromEntryList(baseURL string, names []string, fetch func(strin
 		urls[i] = base + "/entry/" + name + ".txt"
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), mergeDeadline)
+	defer cancel()
+
 	type entryResult struct {
-		data []byte
-		err  error
+		data     []byte
+		err      error
+		finished bool
 	}
 	results := make([]entryResult, len(names))
 	workers := maxParallelEntryFetches
 	if len(names) < workers {
 		workers = len(names)
 	}
+	budget := &fetchBudget{slots: int64(workers)}
+
+	var stopMu sync.Mutex
+	var stopErr error
+	stop := func(err error) {
+		stopMu.Lock()
+		if stopErr == nil {
+			stopErr = err
+			cancel() // abort in-flight fetches too
+		}
+		stopMu.Unlock()
+	}
+	stopped := func() error {
+		stopMu.Lock()
+		defer stopMu.Unlock()
+		if stopErr != nil {
+			return stopErr
+		}
+		return ctx.Err()
+	}
+
 	jobs := make(chan int)
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
@@ -403,27 +487,67 @@ func buildManifestFromEntryList(baseURL string, names []string, fetch func(strin
 		go func() {
 			defer wg.Done()
 			for i := range jobs {
-				data, err := fetch(urls[i])
-				results[i] = entryResult{data: data, err: err}
+				limit, ok := budget.reserve()
+				if !ok {
+					err := fmt.Errorf("merged manifest exceeds %d bytes", maxManifestSize)
+					results[i] = entryResult{err: err, finished: true}
+					stop(err)
+					continue
+				}
+				data, err := fetch(ctx, urls[i], limit)
+				if err == nil && int64(len(data)) > limit {
+					err = fmt.Errorf("response too large from %s (exceeds %d bytes)", urls[i], limit)
+					data = nil
+				}
+				var downloaded int64
+				if err == nil {
+					downloaded = int64(len(data))
+				}
+				budget.release(limit, downloaded)
+				results[i] = entryResult{data: data, err: err, finished: true}
+				if err != nil {
+					stop(err)
+				}
 			}
 		}()
 	}
+
+dispatch:
 	for i := range names {
-		jobs <- i
+		if stopped() != nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			break dispatch
+		case jobs <- i:
+		}
 	}
 	close(jobs)
 	wg.Wait()
 
 	var combined strings.Builder
 	for i, name := range names {
+		if !results[i].finished {
+			return nil, fmt.Errorf("failed to fetch entry %q: %w", name, stopped())
+		}
 		data, err := results[i].data, results[i].err
 		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				if reason := stopped(); reason != nil && !errors.Is(reason, context.Canceled) && !errors.Is(reason, context.DeadlineExceeded) {
+					err = reason
+				}
+			}
 			return nil, fmt.Errorf("failed to fetch entry %q: %w", name, err)
 		}
 		if err := validateEntryFile(name, urls[i], data); err != nil {
 			return nil, err
 		}
-		combined.Write(bytes.TrimRight(data, "\r\n"))
+		trimmed := bytes.TrimRight(data, "\r\n")
+		if combined.Len()+len(trimmed)+1 > maxManifestSize {
+			return nil, fmt.Errorf("merged manifest exceeds %d bytes", maxManifestSize)
+		}
+		combined.Write(trimmed)
 		combined.WriteByte('\n')
 	}
 	return []byte(combined.String()), nil
@@ -452,7 +576,10 @@ func validateEntryFile(name, url string, data []byte) error {
 		if firstMeaningful == "" {
 			firstMeaningful = line
 		}
-		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+		// Only count brackets that hold a valid package name; shell tests
+		// like "[ -f /etc/foo.conf ]" also start and end with brackets.
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") && len(line) > 2 &&
+			platform.ValidatePkgName(line[1:len(line)-1]) == nil {
 			sections++
 		}
 	}
@@ -526,7 +653,7 @@ func resolveManifestContent(content []byte, baseURL string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("downloaded content is empty or invalid — cache not updated: %w", err)
 	}
-	merged, err := buildManifestFromEntryList(baseURL, names, downloadOnce)
+	merged, err := buildManifestFromEntryList(baseURL, names, downloadEntryWithLimit)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch entry files: %w", err)
 	}
@@ -551,12 +678,12 @@ func FetchAndCache(cfg *config.Config) error {
 				continue
 			}
 			triedFallback = true
-			data, fetchErr := downloadOnce(s.url)
+			data, finalURL, fetchErr := downloadOnceWithURL(s.url)
 			if fetchErr != nil {
 				lastErr = fmt.Errorf("%s: %w", s.name, fetchErr)
 				continue
 			}
-			merged, mergeErr := resolveManifestContent(data, indexBaseURL(s.url))
+			merged, mergeErr := resolveManifestContent(data, indexBaseURL(finalURL))
 			if mergeErr != nil {
 				lastErr = fmt.Errorf("%s: %w", s.name, mergeErr)
 				continue
@@ -717,13 +844,30 @@ func downloadOnce(rawURL string) ([]byte, error) {
 	return downloadOnceWithSizeLimit(rawURL, maxManifestSize)
 }
 
-func downloadOnceWithSizeLimit(rawURL string, maxSize int64) ([]byte, error) {
-	return fetchBytes(rawURL, downloadTimeout, maxSize, func(u string) error {
+// downloadOnceWithURL is downloadOnce plus the final URL after redirects.
+func downloadOnceWithURL(rawURL string) ([]byte, string, error) {
+	return fetchBytesWithFinalURL(rawURL, downloadTimeout, maxManifestSize, func(u string) error {
 		if !forgeHostAllowed(u) {
 			return fmt.Errorf("ALPSMORE fetch: disallowed host/scheme: %s", u)
 		}
 		return nil
 	})
+}
+
+func downloadOnceWithSizeLimit(rawURL string, maxSize int64) ([]byte, error) {
+	return downloadEntryWithLimit(context.Background(), rawURL, maxSize)
+}
+
+// downloadEntryWithLimit fetches one entry file capped at maxSize bytes and
+// abortable through ctx (the overall merge deadline).
+func downloadEntryWithLimit(ctx context.Context, rawURL string, maxSize int64) ([]byte, error) {
+	body, _, err := fetchBytesWithContext(ctx, rawURL, downloadTimeout, maxSize, func(u string) error {
+		if !forgeHostAllowed(u) {
+			return fmt.Errorf("ALPSMORE fetch: disallowed host/scheme: %s", u)
+		}
+		return nil
+	})
+	return body, err
 }
 
 // fetchBytes is the single capped HTTP fetch for the package. Every remote
@@ -733,18 +877,37 @@ func downloadOnceWithSizeLimit(rawURL string, maxSize int64) ([]byte, error) {
 // DOWNLOAD regression). validate enforces the caller's URL policy (e.g.
 // HTTPS-only or a forge host allowlist) before any request is made.
 func fetchBytes(rawURL string, timeout time.Duration, maxSize int64, validate func(string) error) ([]byte, error) {
+	body, _, err := fetchBytesWithFinalURL(rawURL, timeout, maxSize, validate)
+	return body, err
+}
+
+// fetchBytesWithFinalURL is fetchBytes plus the final URL after redirects.
+func fetchBytesWithFinalURL(rawURL string, timeout time.Duration, maxSize int64, validate func(string) error) ([]byte, string, error) {
+	return fetchBytesWithContext(context.Background(), rawURL, timeout, maxSize, validate)
+}
+
+// fetchBytesWithContext is the context-aware form of fetchBytesWithFinalURL.
+func fetchBytesWithContext(ctx context.Context, rawURL string, timeout time.Duration, maxSize int64, validate func(string) error) ([]byte, string, error) {
 	if err := validate(rawURL); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	client := newRedirectSafeClient(timeout, validate)
-	resp, err := client.Get(rawURL)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return nil, err
+		return nil, "", err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, "", err
 	}
 	defer resp.Body.Close()
 
+	finalURL := rawURL
+	if resp.Request != nil && resp.Request.URL != nil {
+		finalURL = resp.Request.URL.String()
+	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, rawURL)
+		return nil, finalURL, fmt.Errorf("HTTP %d from %s", resp.StatusCode, rawURL)
 	}
 
 	// Security: limit response size to prevent denial of service. Read one
@@ -754,16 +917,16 @@ func fetchBytes(rawURL string, timeout time.Duration, maxSize int64, validate fu
 	limitedReader := io.LimitReader(resp.Body, maxSize+1)
 	body, err := io.ReadAll(limitedReader)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if len(body) == 0 {
-		return nil, fmt.Errorf("empty response from %s", rawURL)
+		return nil, "", fmt.Errorf("empty response from %s", rawURL)
 	}
 	// Check if we exceeded the size limit
 	if int64(len(body)) > maxSize {
-		return nil, fmt.Errorf("response too large from %s (exceeds %d bytes)", rawURL, maxSize)
+		return nil, "", fmt.Errorf("response too large from %s (exceeds %d bytes)", rawURL, maxSize)
 	}
-	return body, nil
+	return body, finalURL, nil
 }
 
 // hasValidEntries checks for package entries.

@@ -673,13 +673,20 @@ The official alps-more repo can use the entry-list layout:
 `alps more update` detects the layout:
 
 - If `main.txt` has `[name]` sections, it is parsed as the old full manifest.
-- If it is a filename list, alps fetches every `/entry/<name>.txt` from the
-  same mirror (in parallel, up to 8 at a time) and caches the combined
-  manifest locally. All other commands read that cache as before.
+- If it is a filename list, alps fetches every `/entry/<name>.txt` relative
+  to the final `main.txt` URL after redirects (in parallel, up to 8 at a time)
+  and caches the combined manifest locally. All other commands read that cache
+  as before.
+- If the selected mirror cannot serve the full entry set, alps retries the
+  other `main.txt` mirrors before failing the update.
+
+Size caps: an entry list may name at most 1000 entries; each entry download
+and the merged manifest are capped at 10 MB total (a shared byte budget
+across all entry fetches), and the whole merge must finish within 60 seconds.
 
 Errors (bad list line, duplicate name, missing entry file, entry file without
-its matching `[name]` section first, or with more than one entry) stop the
-update and leave the old cache intact.
+its matching `[name]` section first, or with more than one entry, or exceeding
+the size/time caps) stop the update and leave the old cache intact.
 
 ---
 
