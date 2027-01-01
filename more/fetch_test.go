@@ -1145,7 +1145,7 @@ func TestEntryListLayoutUpdateAndInstall(t *testing.T) {
 		"desc = Demo entry from entry file\n" +
 		"version = 1.0.0\n" +
 		"arch = x86_64, aarch64\n" +
-		"os = linux\n" +
+		"os = linux, darwin\n" +
 		"safety = free\n" +
 		"\n" +
 		"cmd_begin\n" +
