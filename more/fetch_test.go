@@ -712,8 +712,9 @@ func TestBuildManifestFromEntryList(t *testing.T) {
 
 	// An entry file must hold exactly one entry, starting with its own section.
 	for name, body := range map[string]string{
-		"two sections": "[foo]\ndesc=Foo\n\n[bar]\ndesc=Bar\n",
-		"leading junk": "junk=1\n[foo]\ndesc=Foo\n",
+		"two sections":       "[foo]\ndesc=Foo\n\n[bar]\ndesc=Bar\n",
+		"duplicate section":  "[foo]\ndesc=A\n\n[foo]\ndesc=B\n",
+		"leading junk":       "junk=1\n[foo]\ndesc=Foo\n",
 	} {
 		body := []byte(body)
 		bad := func(string) ([]byte, error) { return body, nil }
@@ -770,6 +771,71 @@ func TestBuildManifestFromEntryListParallel(t *testing.T) {
 	}
 	if peak == 0 || peak > maxParallelEntryFetches {
 		t.Errorf("peak parallel fetches = %d, want 1..%d", peak, maxParallelEntryFetches)
+	}
+}
+
+// TestEntryListLayoutFallsBackToOtherMirror verifies that a missing or bad
+// entry file on the chosen mirror does not fail the update when another
+// main.txt mirror can serve the full entry set.
+func TestEntryListLayoutFallsBackToOtherMirror(t *testing.T) {
+	t.Setenv("TERM", "")
+
+	oldCacheDir := cacheDirOverride
+	cacheDirOverride = t.TempDir()
+	t.Cleanup(func() { cacheDirOverride = oldCacheDir })
+
+	var mirror1Tried, mirror1Entry, mirror2Entry int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/mirror1/main.txt", func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "demo-tool.txt\n")
+	})
+	mux.HandleFunc("/mirror1/entry/demo-tool.txt", func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&mirror1Tried, 1)
+		atomic.AddInt32(&mirror1Entry, 1)
+		http.NotFound(w, r)
+	})
+	mux.HandleFunc("/mirror2/main.txt", func(w http.ResponseWriter, r *http.Request) {
+		// Fail until mirror 1 has been tried as the selected mirror, so the
+		// initial race always selects mirror 1 and the retry selects mirror 2.
+		if atomic.LoadInt32(&mirror1Tried) == 0 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		io.WriteString(w, "demo-tool.txt\n")
+	})
+	mux.HandleFunc("/mirror2/entry/demo-tool.txt", func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&mirror2Entry, 1)
+		io.WriteString(w, "[demo-tool]\ndesc=From fallback mirror\ncmd_begin\necho hi\ncmd_end\n")
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	oldSources := manifestSources
+	manifestSources = []manifestSource{
+		{url: srv.URL + "/mirror1/main.txt", name: "Mirror 1"},
+		{url: srv.URL + "/mirror2/main.txt", name: "Mirror 2"},
+	}
+	t.Cleanup(func() { manifestSources = oldSources })
+
+	oldAllowed := forgeHostAllowed
+	forgeHostAllowed = func(u string) bool {
+		parsed, err := url.Parse(u)
+		return err == nil && parsed.Host == srv.Listener.Addr().String()
+	}
+	t.Cleanup(func() { forgeHostAllowed = oldAllowed })
+
+	if err := FetchAndCache(&config.Config{}); err != nil {
+		t.Fatalf("FetchAndCache error: %v", err)
+	}
+	cached, err := ReadCache()
+	if err != nil {
+		t.Fatalf("ReadCache error: %v", err)
+	}
+	if !strings.Contains(string(cached), "From fallback mirror") {
+		t.Errorf("cache did not use fallback mirror entry:\n%s", cached)
+	}
+	if atomic.LoadInt32(&mirror1Entry) == 0 || atomic.LoadInt32(&mirror2Entry) == 0 {
+		t.Errorf("entry hits: mirror1=%d mirror2=%d, want both > 0", mirror1Entry, mirror2Entry)
 	}
 }
 

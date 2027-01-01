@@ -125,6 +125,7 @@ func Search(query string, cfg *config.Config) ([]*Entry, error) {
 			results = append(results, e)
 		}
 	}
+	sort.Slice(results, func(i, j int) bool { return results[i].Name < results[j].Name })
 	return results, nil
 }
 

@@ -454,6 +454,7 @@ func Remove(pkgName string, noConfirm bool) error {
 	if noConfirm {
 		args = append(args, "--noconfirm")
 	}
+	announceCommand("remove", args...)
 	cmd, err := priv.Command(args...)
 	if err != nil {
 		return err

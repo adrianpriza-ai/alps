@@ -396,6 +396,14 @@ func EditorIsSafe(editor string) bool {
 	return editorIsSafe(editor)
 }
 
+// announceCommand prints an alps command line before an external command
+// runs, so its output does not appear without context.
+func announceCommand(verb string, args ...string) {
+	cfg := config.LoadCached()
+	ui.Msgf(cfg, ui.LevelInfo, "%s %s(%s)%s", verb, cfg.Style.ColorDim, strings.Join(args, " "), cfg.Style.ColorReset)
+	fmt.Println()
+}
+
 func configSymbols() (ok, warn, arrow string) {
 	s := config.LoadCached().Style
 	return s.SymOK, s.SymWarn, s.SymArrow

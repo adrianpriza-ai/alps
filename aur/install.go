@@ -98,9 +98,8 @@ func Install(pkgNames []string, noConfirm bool) error {
 // --noconfirm is intentionally never passed: AUR installs must always be
 // confirmed interactively, even when the caller requested no confirmations.
 func installWithHelper(helper string, pkgNames []string) error {
-	_, _, arrow := configSymbols()
 	args := append([]string{"-S"}, pkgNames...)
-	fmt.Printf("  %s using %s: %s\n\n", arrow, helper, strings.Join(pkgNames, " "))
+	announceCommand("install", append([]string{helper}, args...)...)
 	if err := priv.Invalidate(); err != nil {
 		warnStderr("failed to invalidate sudo credentials before %s: %v", helper, err)
 	}
@@ -776,6 +775,7 @@ func installBuiltPackages(pkgPaths []string, noConfirm bool) error {
 		args = append(args, "--noconfirm")
 	}
 	args = append(args, pkgPaths...)
+	announceCommand("install", args...)
 	cmd, err := priv.Command(args...)
 	if err != nil {
 		return fmt.Errorf("privilege escalation failed: %w", err)
@@ -1194,6 +1194,7 @@ func installBuiltPackage(path string, noConfirm bool) error {
 		args = append(args, "--noconfirm")
 	}
 	args = append(args, path)
+	announceCommand("install", args...)
 	cmd, err := priv.Command(args...)
 	if err != nil {
 		return fmt.Errorf("privilege escalation failed: %w", err)

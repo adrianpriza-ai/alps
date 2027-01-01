@@ -276,10 +276,11 @@ func isCacheValid() bool {
 
 // fetchResult holds download outcome.
 type fetchResult struct {
-	data    []byte
-	src     string
-	baseURL string
-	err     error
+	data      []byte
+	src       string
+	baseURL   string
+	sourceURL string
+	err       error
 }
 
 // manifestSource is one main.txt mirror tried by fetchRace.
@@ -296,12 +297,12 @@ var manifestSources = []manifestSource{
 }
 
 // fetchRace gets data from fastest mirror.
-func fetchRace() (data []byte, src string, baseURL string, err error) {
+func fetchRace() (data []byte, src string, baseURL string, sourceURL string, err error) {
 	ch := make(chan fetchResult, len(manifestSources))
 	for _, s := range manifestSources {
 		go func(url, name string) {
 			d, e := downloadOnce(url)
-			ch <- fetchResult{d, name, indexBaseURL(url), e}
+			ch <- fetchResult{d, name, indexBaseURL(url), url, e}
 		}(s.url, s.name)
 	}
 
@@ -313,11 +314,11 @@ func fetchRace() (data []byte, src string, baseURL string, err error) {
 			continue
 		}
 		if manifestContentValid(r.data) {
-			return r.data, r.src, r.baseURL, nil
+			return r.data, r.src, r.baseURL, r.sourceURL, nil
 		}
 		lastErr = fmt.Errorf("invalid content from %s", r.src)
 	}
-	return nil, "", "", fmt.Errorf("all sources failed: %w", lastErr)
+	return nil, "", "", "", fmt.Errorf("all sources failed: %w", lastErr)
 }
 
 // indexBaseURL turns a mirror's main.txt URL into the base URL of its index
@@ -441,15 +442,25 @@ func validateEntryFile(name, url string, data []byte) error {
 		return fmt.Errorf("entry file %q must define only [%s]", url, name)
 	}
 	header := "[" + name + "]"
+	firstMeaningful := ""
+	sections := 0
 	for _, raw := range strings.Split(string(data), "\n") {
 		line := strings.TrimSpace(raw)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		if line != header {
-			return fmt.Errorf("entry file %q must start with [%s]", url, name)
+		if firstMeaningful == "" {
+			firstMeaningful = line
 		}
-		break
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			sections++
+		}
+	}
+	if firstMeaningful != header {
+		return fmt.Errorf("entry file %q must start with [%s]", url, name)
+	}
+	if sections != 1 {
+		return fmt.Errorf("entry file %q must contain exactly one [%s] section", url, name)
 	}
 	return nil
 }
@@ -504,24 +515,63 @@ func resolveServer(servers []string) (string, error) {
 	return "", fmt.Errorf("no reachable server found")
 }
 
+// resolveManifestContent turns main.txt content into a full manifest. For the
+// entry-list layout it fetches and merges /entry/<name>.txt from the mirror
+// that served the list.
+func resolveManifestContent(content []byte, baseURL string) ([]byte, error) {
+	if hasValidEntries(content) {
+		return content, nil
+	}
+	names, err := parseEntryList(content)
+	if err != nil {
+		return nil, fmt.Errorf("downloaded content is empty or invalid — cache not updated: %w", err)
+	}
+	merged, err := buildManifestFromEntryList(baseURL, names, downloadOnce)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch entry files: %w", err)
+	}
+	return merged, nil
+}
+
 // FetchAndCache downloads and caches main.txt.
 func FetchAndCache(cfg *config.Config) error {
-	content, src, baseURL, err := fetchRace()
+	content, src, baseURL, sourceURL, err := fetchRace()
 	if err != nil {
 		return fmt.Errorf("failed to fetch repo: %w", err)
 	}
 
-	if !hasValidEntries(content) {
-		// New-style layout: main.txt is a list of /entry/<name>.txt files.
-		names, listErr := parseEntryList(content)
-		if listErr != nil {
-			return fmt.Errorf("downloaded content is empty or invalid — cache not updated: %w", listErr)
+	resolved, err := resolveManifestContent(content, baseURL)
+	if err != nil {
+		// An entry file may be missing or bad on the chosen mirror. Try the
+		// other main.txt mirrors before failing the update.
+		triedFallback := false
+		lastErr := err
+		for _, s := range manifestSources {
+			if s.url == sourceURL {
+				continue
+			}
+			triedFallback = true
+			data, fetchErr := downloadOnce(s.url)
+			if fetchErr != nil {
+				lastErr = fmt.Errorf("%s: %w", s.name, fetchErr)
+				continue
+			}
+			merged, mergeErr := resolveManifestContent(data, indexBaseURL(s.url))
+			if mergeErr != nil {
+				lastErr = fmt.Errorf("%s: %w", s.name, mergeErr)
+				continue
+			}
+			resolved, src, err = merged, s.name, nil
+			break
 		}
-		content, err = buildManifestFromEntryList(baseURL, names, downloadOnce)
 		if err != nil {
-			return fmt.Errorf("failed to fetch entry files: %w", err)
+			if triedFallback {
+				return fmt.Errorf("%w (fallback mirrors also failed: %v)", err, lastErr)
+			}
+			return err
 		}
 	}
+	content = resolved
 
 	if !hasValidEntries(content) {
 		return fmt.Errorf("downloaded content is empty or invalid — cache not updated")

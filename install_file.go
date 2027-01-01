@@ -361,7 +361,7 @@ func installDebPackage(p string, f pack.Flags, cfg *config.Config) bool {
 		return runBackendCommand([]string{realApt, "install"}, []string{normalizeLocalFile(p)}, cfg, realApt, "install", f, nil)
 	}
 	if hasCommand("dpkg") {
-		return runLocalCommand([]string{"dpkg", "-i", p}, true, f, cfg)
+		return runLocalCommand("install", []string{"dpkg", "-i", p}, true, f, cfg)
 	}
 	ui.Msg(cfg, ui.LevelError, "Cannot install .deb: apt and dpkg were not found")
 	return false
@@ -379,10 +379,10 @@ func installRPMPackage(p string, f pack.Flags, cfg *config.Config) bool {
 			args = append(args, "-y")
 		}
 		args = append(args, "--", normalizeLocalFile(p))
-		return runLocalCommand(args, true, f, cfg)
+		return runLocalCommand("install", args, true, f, cfg)
 	}
 	if hasCommand("rpm") {
-		return runLocalCommand([]string{"rpm", "-U", p}, true, f, cfg)
+		return runLocalCommand("install", []string{"rpm", "-U", p}, true, f, cfg)
 	}
 	ui.Msg(cfg, ui.LevelError, "Cannot install .rpm: dnf, zypper, yum and rpm were not found")
 	return false
@@ -410,13 +410,13 @@ func installAndroidAPK(p string, f pack.Flags, cfg *config.Config) bool {
 		abs = p
 	}
 	if hasCommand("termux-open") {
-		return runLocalCommand([]string{"termux-open", "--content-type", "application/vnd.android.package-archive", abs}, false, f, cfg)
+		return runLocalCommand("install", []string{"termux-open", "--content-type", "application/vnd.android.package-archive", abs}, false, f, cfg)
 	}
 	if hasCommand("adb") {
-		return runLocalCommand([]string{"adb", "install", "-r", abs}, false, f, cfg)
+		return runLocalCommand("install", []string{"adb", "install", "-r", abs}, false, f, cfg)
 	}
 	if pm := androidPMCommand(); pm != "" {
-		return runLocalCommand([]string{pm, "install", "-r", abs}, false, f, cfg)
+		return runLocalCommand("install", []string{pm, "install", "-r", abs}, false, f, cfg)
 	}
 	ui.Msg(cfg, ui.LevelError, "No Android APK installer found (need termux-open, adb, or pm)")
 	return false
@@ -441,7 +441,7 @@ func installMacPackage(kind packageKind, p string, f pack.Flags, cfg *config.Con
 	}
 	switch kind {
 	case kindMacPKG:
-		return runLocalCommand([]string{"installer", "-pkg", p, "-target", "/"}, true, f, cfg)
+		return runLocalCommand("install", []string{"installer", "-pkg", p, "-target", "/"}, true, f, cfg)
 	case kindMacApp:
 		return installMacAppBundle(p, f, cfg)
 	case kindMacDMG:
@@ -463,7 +463,7 @@ func installMacAppBundle(appPath string, f pack.Flags, cfg *config.Config) bool 
 		}
 		// Remove the old bundle first: ditto merges into an existing directory
 		// and cp -R would copy the new bundle inside it.
-		if !runLocalCommand([]string{"rm", "-rf", dst}, true, f, cfg) {
+		if !runLocalCommand("remove", []string{"rm", "-rf", dst}, true, f, cfg) {
 			return false
 		}
 	}
@@ -475,7 +475,7 @@ func installMacAppBundle(appPath string, f pack.Flags, cfg *config.Config) bool 
 		}
 		args = []string{"cp", "-R", appPath, dst}
 	}
-	return runLocalCommand(args, true, f, cfg)
+	return runLocalCommand("install", args, true, f, cfg)
 }
 
 func installMacDMG(dmgPath string, f pack.Flags, cfg *config.Config) bool {
@@ -530,12 +530,12 @@ func installMacDMG(dmgPath string, f pack.Flags, cfg *config.Config) bool {
 	if payloadKind == kindMacApp {
 		return installMacAppBundle(payload, f, cfg)
 	}
-	return runLocalCommand([]string{"installer", "-pkg", payload, "-target", "/"}, true, f, cfg)
+	return runLocalCommand("install", []string{"installer", "-pkg", payload, "-target", "/"}, true, f, cfg)
 }
 
 // runLocalCommand runs a local installer command with optional privilege
 // escalation. Dry-run prints the command instead of running it.
-func runLocalCommand(args []string, useSudo bool, f pack.Flags, cfg *config.Config) bool {
+func runLocalCommand(verb string, args []string, useSudo bool, f pack.Flags, cfg *config.Config) bool {
 	if len(args) == 0 {
 		return false
 	}
@@ -551,7 +551,8 @@ func runLocalCommand(args []string, useSudo bool, f pack.Flags, cfg *config.Conf
 		fmt.Printf("DRY-RUN: %s%s\n", prefix, display)
 		return true
 	}
-	ui.Msgf(cfg, ui.LevelInfo, "%s", display)
+	ui.Msgf(cfg, ui.LevelInfo, "%s %s(%s)%s", verb, cfg.Style.ColorDim, display, cfg.Style.ColorReset)
+	fmt.Println()
 
 	var cmd *exec.Cmd
 	var err error

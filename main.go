@@ -522,6 +522,20 @@ func ensureSudo() error {
 	return priv.Ensure()
 }
 
+// announceCommand prints an alps command line before an external command
+// runs, so its output does not appear without context.
+func announceCommand(cfg *config.Config, verb string, args ...string) {
+	ui.Msgf(cfg, ui.LevelInfo, "%s %s(%s)%s", verb, cfg.Style.ColorDim, strings.Join(args, " "), cfg.Style.ColorReset)
+	fmt.Println()
+}
+
+// announceExtra prints the command that an extra backend verb will run.
+func announceExtra(cfg *config.Config, backendName, verb string, f pack.Flags, trailing ...string) {
+	if args, err := extra.CommandLine(backendName, verb, f, trailing...); err == nil {
+		announceCommand(cfg, verb, args...)
+	}
+}
+
 func runEditSources(backend string, cfg *config.Config) {
 	var sourcesFile string
 	var editor string
@@ -625,6 +639,7 @@ func runPacmanAutoremove(cfg *config.Config) {
 	}
 
 	args := append([]string{"pacman", "-Rns", "--noconfirm"}, orphans...)
+	announceCommand(cfg, "remove", args...)
 	cmd, err := priv.Command(args...)
 	if err != nil {
 		ui.Msgf(cfg, ui.LevelError, "%v", err)
@@ -723,15 +738,11 @@ func runPacmanWithAURFallback(args []string, dryRun bool, cfg *config.Config) {
 		ui.Msgf(cfg, ui.LevelInfo, "build local PKGBUILD %s%s%s",
 			cfg.Style.ColorDim, strings.Join(pkgbuildDirs, " "), cfg.Style.ColorReset)
 	}
-	if len(filePkgs) > 0 {
-		ui.Msgf(cfg, ui.LevelInfo, "install %s(pacman -U %s)%s",
-			cfg.Style.ColorDim, strings.Join(filePkgs, " "), cfg.Style.ColorReset)
-	}
 	if len(namePkgs) > 0 {
-		ui.Msgf(cfg, ui.LevelInfo, "install %s(pacman -S %s)%s",
-			cfg.Style.ColorDim, strings.Join(namePkgs, " "), cfg.Style.ColorReset)
+		announceCommand(cfg, "install", append([]string{"pacman", "-S"}, namePkgs...)...)
+	} else {
+		fmt.Println()
 	}
-	fmt.Println()
 
 	var notFound []string
 	if len(namePkgs) > 0 {
@@ -790,6 +801,7 @@ func pacmanInstallRepoPkgs(repoPkgs []string, dryRun, noConfirm, force bool, cfg
 }
 
 func pacmanInstallFilePkgs(filePkgs []string, dryRun, noConfirm, force bool, cfg *config.Config) bool {
+	announceCommand(cfg, "install", append([]string{"pacman", "-U"}, filePkgs...)...)
 	return pacmanInstallTargets("-U", filePkgs, dryRun, noConfirm, force, cfg)
 }
 
@@ -1219,7 +1231,7 @@ func runSelfUpdate(args []string, cfg *config.Config) {
 			return
 		}
 		ui.Msg(cfg, ui.LevelInfo, "Updating the package through the package manager...")
-		if err := runUpdateSteps(install); err != nil {
+		if err := runUpdateSteps(install, cfg); err != nil {
 			ui.Msgf(cfg, ui.LevelError, "self-update failed: %v", err)
 			os.Exit(1)
 		}
@@ -1300,11 +1312,12 @@ func formatSteps(steps [][]string) string {
 	return strings.Join(parts, " && ")
 }
 
-func runUpdateSteps(install selfupdate.Install) error {
+func runUpdateSteps(install selfupdate.Install, cfg *config.Config) error {
 	for _, step := range install.Steps {
 		if len(step) == 0 {
 			continue
 		}
+		announceCommand(cfg, "update", step...)
 		var cmd *exec.Cmd
 		var err error
 		if install.UseSudo {
@@ -1485,6 +1498,7 @@ func extraBackendInstall(backendName string, pkgs []string, f pack.Flags, cfg *c
 		ui.Msgf(cfg, ui.LevelWarn, "DRY-RUN: would install %s package(s): %s", backendName, strings.Join(pkgs, " "))
 		return
 	}
+	announceExtra(cfg, backendName, "install", f, pkgs...)
 	if err := extra.Install(backendName, pkgs, false, f); err != nil {
 		ui.Msgf(cfg, ui.LevelError, "%v", err)
 		os.Exit(1)
@@ -1501,6 +1515,7 @@ func extraBackendRemove(backendName string, pkgs []string, f pack.Flags, cfg *co
 		ui.Msgf(cfg, ui.LevelWarn, "DRY-RUN: would remove %s package: %s", backendName, pkgs[0])
 		return
 	}
+	announceExtra(cfg, backendName, "remove", f, pkgs[0])
 	if err := extra.Remove(backendName, pkgs[0], f); err != nil {
 		ui.Msgf(cfg, ui.LevelError, "%v", err)
 		os.Exit(1)
@@ -1517,6 +1532,7 @@ func extraBackendPurge(backendName string, pkgs []string, f pack.Flags, cfg *con
 		ui.Msgf(cfg, ui.LevelWarn, "DRY-RUN: would purge %s package: %s", backendName, pkgs[0])
 		return
 	}
+	announceExtra(cfg, backendName, "purge", f, pkgs[0])
 	if err := extra.Purge(backendName, pkgs[0], f); err != nil {
 		ui.Msgf(cfg, ui.LevelError, "%v", err)
 		os.Exit(1)
@@ -1529,6 +1545,7 @@ func extraBackendSearch(backendName string, rest, pkgs []string, f pack.Flags, c
 		ui.Msgf(cfg, ui.LevelError, "Usage: alps %s search <query>", backendName)
 		os.Exit(1)
 	}
+	announceExtra(cfg, backendName, "search", f, strings.Join(pkgs, " "))
 	if err := extra.Search(backendName, strings.Join(pkgs, " "), f); err != nil {
 		ui.Msgf(cfg, ui.LevelError, "%v", err)
 		os.Exit(1)
@@ -1540,6 +1557,7 @@ func extraBackendShow(backendName string, pkgs []string, f pack.Flags, cfg *conf
 		ui.Msgf(cfg, ui.LevelError, "Usage: alps %s show <package>", backendName)
 		os.Exit(1)
 	}
+	announceExtra(cfg, backendName, "show", f, pkgs[0])
 	if err := extra.Show(backendName, pkgs[0], f); err != nil {
 		ui.Msgf(cfg, ui.LevelError, "%v", err)
 		os.Exit(1)
@@ -1547,6 +1565,7 @@ func extraBackendShow(backendName string, pkgs []string, f pack.Flags, cfg *conf
 }
 
 func extraBackendList(backendName string, cfg *config.Config) {
+	announceExtra(cfg, backendName, "list", pack.Flags{})
 	if err := extra.List(backendName); err != nil {
 		ui.Msgf(cfg, ui.LevelError, "%v", err)
 		os.Exit(1)
@@ -1558,6 +1577,7 @@ func extraBackendUpdate(backendName string, f pack.Flags, cfg *config.Config) {
 		ui.Msgf(cfg, ui.LevelWarn, "DRY-RUN: would update all %s packages", backendName)
 		return
 	}
+	announceExtra(cfg, backendName, "update", f)
 	if err := extra.Update(backendName, f); err != nil {
 		ui.Msgf(cfg, ui.LevelError, "%v", err)
 		os.Exit(1)
@@ -1570,6 +1590,7 @@ func extraBackendUpgrade(backendName string, f pack.Flags, cfg *config.Config) {
 		ui.Msgf(cfg, ui.LevelWarn, "DRY-RUN: would upgrade all %s packages", backendName)
 		return
 	}
+	announceExtra(cfg, backendName, "upgrade", f)
 	if err := extra.Upgrade(backendName, f); err != nil {
 		ui.Msgf(cfg, ui.LevelError, "%v", err)
 		os.Exit(1)
@@ -1582,6 +1603,7 @@ func extraBackendAutoremove(backendName string, f pack.Flags, cfg *config.Config
 		ui.Msgf(cfg, ui.LevelWarn, "DRY-RUN: would autoremove unused %s packages", backendName)
 		return
 	}
+	announceExtra(cfg, backendName, "autoremove", f)
 	if err := extra.Autoremove(backendName, f); err != nil {
 		ui.Msgf(cfg, ui.LevelError, "%v", err)
 		os.Exit(1)
@@ -1594,6 +1616,7 @@ func extraBackendClean(backendName string, f pack.Flags, cfg *config.Config) {
 		ui.Msgf(cfg, ui.LevelWarn, "DRY-RUN: would clean %s package cache", backendName)
 		return
 	}
+	announceExtra(cfg, backendName, "clean", f)
 	if err := extra.Clean(backendName, f); err != nil {
 		ui.Msgf(cfg, ui.LevelError, "%v", err)
 		os.Exit(1)
@@ -1740,8 +1763,7 @@ func runAptWithSnapFallback(args []string, dryRun bool, cfg *config.Config) {
 		}
 		fmt.Println()
 	}
-	ui.Msgf(cfg, ui.LevelInfo, "install (%s install %s)", realBackend, strings.Join(pkgs, " "))
-	fmt.Println()
+	announceCommand(cfg, "install", append([]string{realBackend, "install"}, pkgs...)...)
 
 	var notFound []string
 	var repoPkgs []string
@@ -1829,6 +1851,7 @@ func runAptWithSnapFallback(args []string, dryRun bool, cfg *config.Config) {
 		if dryRun {
 			ui.Msgf(cfg, ui.LevelWarn, "DRY-RUN: would prompt to install snap package(s): %s", strings.Join(notFound, " "))
 		} else if ui.Confirm() {
+			announceExtra(cfg, "snap", "install", pack.Flags{}, notFound...)
 			if err := extra.Install("snap", notFound, false, pack.Flags{}); err != nil {
 				ui.Msgf(cfg, ui.LevelError, "%v", err)
 			} else {

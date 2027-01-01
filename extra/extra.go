@@ -248,6 +248,12 @@ func buildVerbArgs(backendName, verb string, f Flags, trailing ...string) ([]str
 	return args, nil
 }
 
+// CommandLine returns the argv that buildVerbArgs would run for a backend
+// verb. Callers use it to show the command before it runs.
+func CommandLine(backendName, verb string, f Flags, trailing ...string) ([]string, error) {
+	return buildVerbArgs(backendName, verb, f, trailing...)
+}
+
 // Install installs packages via the specified backend.
 // The classic parameter is only used for snap backend.
 func Install(backendName string, pkgNames []string, classic bool, f Flags) error {

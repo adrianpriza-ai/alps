@@ -111,8 +111,15 @@ func (b *Backend) List(args []string) error {
 		ui.Msgf(b.cfg, ui.LevelWarn, "could not read installed state: %v", err)
 		installed = make(map[string]more.InstalledRecord)
 	}
+	names := make([]string, 0, len(entries))
+	for name := range entries {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
 	fmt.Println()
-	for _, e := range entries {
+	for _, name := range names {
+		e := entries[name]
 		installedVer := ""
 		if rec, ok := installed[e.Name]; ok {
 			installedVer = rec.Version

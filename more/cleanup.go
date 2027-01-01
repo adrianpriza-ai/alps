@@ -12,9 +12,9 @@ import (
 
 // cleanupOwnedItems removes tracked items with proper privilege handling.
 // Uses sudo on non-Termux systems unless already root.
-func cleanupOwnedItems(items []OwnedItem) {
+func cleanupOwnedItems(items []OwnedItem) error {
 	if len(items) == 0 {
-		return
+		return nil
 	}
 
 	style := currentStyle()
@@ -25,6 +25,7 @@ func cleanupOwnedItems(items []OwnedItem) {
 
 	// Check if we need sudo
 	needSudo := !platform.IsTermux() && !platform.IsMacOS() && !platform.IsRoot()
+	failed := 0
 
 	for i := len(items) - 1; i >= 0; i-- {
 		item := items[i]
@@ -33,29 +34,37 @@ func cleanupOwnedItems(items []OwnedItem) {
 		case "file":
 			if err := removePathWithSudo(item.Path, needSudo); err != nil {
 				fmt.Printf("  %s  failed to remove file %s: %v\n", symWarn, item.Path, err)
+				failed++
 			} else {
 				fmt.Printf("  %s  removed file %s\n", symOK, item.Path)
 			}
 		case "dir":
 			if err := removeDir(item.Path); err != nil {
 				fmt.Printf("  %s  failed to remove directory %s: %v\n", symWarn, item.Path, err)
+				failed++
 			} else {
 				fmt.Printf("  %s  removed directory %s\n", symOK, item.Path)
 			}
 		case "symlink":
 			if err := removePathWithSudo(item.Path, needSudo); err != nil {
 				fmt.Printf("  %s  failed to remove symlink %s: %v\n", symWarn, item.Path, err)
+				failed++
 			} else {
 				fmt.Printf("  %s  removed symlink %s\n", symOK, item.Path)
 			}
 		case "service":
 			if err := removeService(item.Path); err != nil {
 				fmt.Printf("  %s  failed to remove service %s: %v\n", symWarn, item.Path, err)
+				failed++
 			} else {
 				fmt.Printf("  %s  removed service %s\n", symOK, item.Path)
 			}
 		}
 	}
+	if failed > 0 {
+		return fmt.Errorf("%d owned item(s) could not be removed", failed)
+	}
+	return nil
 }
 
 // removePathWithSudo removes a file or symlink with optional sudo privilege escalation.
@@ -78,6 +87,14 @@ func removePathWithSudo(path string, useSudo bool) error {
 // Uses the runner package for consistent privilege escalation on systems
 // where the directory may require elevated permissions to remove.
 func removeDir(path string) error {
+	if strings.HasPrefix(path, "-") {
+		return fmt.Errorf("refusing to remove flag-shaped path %q", path)
+	}
+	// A missing directory is already gone; retrying cleanup must not keep
+	// failing forever on an item that was removed earlier.
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		return nil
+	}
 	r := runner.NewDefaultRunner(false)
 	cmd := runner.BuildCommand("rmdir", path).WithPrivilege()
 	if err := r.Run(context.Background(), cmd); err != nil {
@@ -111,7 +128,9 @@ func removeService(service string) error {
 	// Remove the service file
 	serviceFile := "/etc/systemd/system/" + service
 	if _, err := os.Stat(serviceFile); err == nil {
-		removePathWithSudo(serviceFile, true)
+		if err := removePathWithSudo(serviceFile, true); err != nil {
+			return err
+		}
 	}
 
 	return nil

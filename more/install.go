@@ -113,8 +113,11 @@ func Remove(e *Entry, cfg *config.Config) error {
 	lines, err := Scrape(e, platform.OperationRemove)
 	if err != nil {
 		if isInstalled && len(rec.OwnedItems) > 0 {
-			// Even if remove commands fail, try to remove tracked items
-			cleanupOwnedItems(rec.OwnedItems)
+			// Even if remove commands fail, try to remove tracked items.
+			// Keep the installed record when any item could not be removed.
+			if err := cleanupOwnedItems(rec.OwnedItems); err != nil {
+				return err
+			}
 			return UnmarkInstalled(e.Name)
 		}
 		return err
@@ -144,10 +147,9 @@ func Remove(e *Entry, cfg *config.Config) error {
 
 	// Step 2: Remove tracked items (always run this last)
 	if isInstalled {
-		cleanupOwnedItems(rec.OwnedItems)
-	}
-
-	if isInstalled {
+		if err := cleanupOwnedItems(rec.OwnedItems); err != nil {
+			return err
+		}
 		return UnmarkInstalled(e.Name)
 	}
 	return nil
@@ -364,10 +366,9 @@ func Purge(name string, cfg *config.Config) error {
 
 	// Step 3: Remove tracked items (always run this last)
 	if isInstalled {
-		cleanupOwnedItems(rec.OwnedItems)
-	}
-
-	if isInstalled {
+		if err := cleanupOwnedItems(rec.OwnedItems); err != nil {
+			return err
+		}
 		return UnmarkInstalled(name)
 	}
 	return nil
@@ -547,7 +548,10 @@ func runOperation(e *Entry, op platform.OperationType) error {
 	if op == platform.OperationUpgrade && len(oldOwned) > 0 {
 		stale := diffOwnedItems(oldOwned, newOwned)
 		if len(stale) > 0 {
-			cleanupOwnedItems(stale)
+			if err := cleanupOwnedItems(stale); err != nil {
+				// Keep stale items tracked so a later remove can retry them.
+				newOwned = append(newOwned, stale...)
+			}
 		}
 	}
 
