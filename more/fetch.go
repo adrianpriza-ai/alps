@@ -396,46 +396,70 @@ func parseEntryList(data []byte) ([]string, error) {
 // at the same time, so a long entry list does not open too many connections.
 const maxParallelEntryFetches = 8
 
-// fetchBudget bounds the bytes downloaded across all entry fetches of one
-// merge to maxManifestSize. Each in-flight fetch reserves a share before
-// fetching and releases the unused share afterwards, so concurrent workers
-// cannot each be handed the same full remaining limit.
+var errMergedManifestTooLarge = fmt.Errorf("merged manifest exceeds %d bytes", maxManifestSize)
+
+// fetchBudget bounds the bytes read from all entry responses of one merge to
+// maxManifestSize (+1 to distinguish an exact-size body from an oversized one).
+// The merge stores it in the request context, so concurrent entry fetches draw
+// from one shared limit as they read instead of downloading whole files first.
 type fetchBudget struct {
-	mu     sync.Mutex
-	used   int64
-	active int64
-	slots  int64
+	mu    sync.Mutex
+	total int64
 }
 
-func (b *fetchBudget) reserve() (int64, bool) {
+func (b *fetchBudget) reserveRead(want int64) (int64, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	remaining := int64(maxManifestSize) - b.used - b.active
+	remaining := int64(maxManifestSize) + 1 - b.total
 	if remaining <= 0 {
-		return 0, false
+		return 0, errMergedManifestTooLarge
 	}
-	share := int64(maxManifestSize) / b.slots
-	if share > remaining {
-		share = remaining
+	if want > remaining {
+		want = remaining
 	}
-	b.active += share
-	return share, true
+	b.total += want
+	return want, nil
 }
 
-func (b *fetchBudget) release(reserved, downloaded int64) {
+func (b *fetchBudget) releaseUnused(reserved, used int64) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.active -= reserved
-	b.used += downloaded
+	b.total -= reserved - used
+	b.mu.Unlock()
 }
 
-// buildManifestFromEntryList downloads each listed /entry/<name>.txt with a
-// bounded number of parallel fetches and combines them into one legacy-format
-// manifest, so the rest of the package keeps reading the cache unchanged. All
-// fetches share a maxManifestSize byte budget and an overall deadline; the
-// first error or budget exhaustion stops dispatch. Any failed fetch or invalid
-// entry fails the whole build, and results are validated in list order so the
-// error is deterministic.
+type fetchBudgetKey struct{}
+
+func budgetFromContext(ctx context.Context) *fetchBudget {
+	b, _ := ctx.Value(fetchBudgetKey{}).(*fetchBudget)
+	return b
+}
+
+// budgetReader charges each read to the shared fetchBudget before reading, so
+// parallel entry fetches cannot together read more than maxManifestSize.
+type budgetReader struct {
+	r      io.Reader
+	budget *fetchBudget
+}
+
+func (r *budgetReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	allowed, err := r.budget.reserveRead(int64(len(p)))
+	if err != nil {
+		return 0, err
+	}
+	n, readErr := r.r.Read(p[:allowed])
+	r.budget.releaseUnused(allowed, int64(n))
+	return n, readErr
+}
+
+// buildManifestFromEntryList downloads each listed /entry/<name>.txt in
+// parallel batches and combines them into one legacy-format manifest as soon
+// as each batch finishes, so the rest of the package keeps reading the cache
+// unchanged. Entry reads share one maxManifestSize byte budget and an overall
+// deadline. A failed fetch, invalid entry or full size budget stops the merge
+// at once, and entries are validated and appended in list order.
 func buildManifestFromEntryList(baseURL string, names []string, fetch func(context.Context, string, int64) ([]byte, error)) ([]byte, error) {
 	if len(names) == 0 {
 		return nil, fmt.Errorf("entry list is empty")
@@ -448,107 +472,91 @@ func buildManifestFromEntryList(baseURL string, names []string, fetch func(conte
 
 	ctx, cancel := context.WithTimeout(context.Background(), mergeDeadline)
 	defer cancel()
-
-	type entryResult struct {
-		data     []byte
-		err      error
-		finished bool
-	}
-	results := make([]entryResult, len(names))
-	workers := maxParallelEntryFetches
-	if len(names) < workers {
-		workers = len(names)
-	}
-	budget := &fetchBudget{slots: int64(workers)}
-
-	var stopMu sync.Mutex
-	var stopErr error
-	stop := func(err error) {
-		stopMu.Lock()
-		if stopErr == nil {
-			stopErr = err
-			cancel() // abort in-flight fetches too
-		}
-		stopMu.Unlock()
-	}
-	stopped := func() error {
-		stopMu.Lock()
-		defer stopMu.Unlock()
-		if stopErr != nil {
-			return stopErr
-		}
-		return ctx.Err()
-	}
-
-	jobs := make(chan int)
-	var wg sync.WaitGroup
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := range jobs {
-				limit, ok := budget.reserve()
-				if !ok {
-					err := fmt.Errorf("merged manifest exceeds %d bytes", maxManifestSize)
-					results[i] = entryResult{err: err, finished: true}
-					stop(err)
-					continue
-				}
-				data, err := fetch(ctx, urls[i], limit)
-				if err == nil && int64(len(data)) > limit {
-					err = fmt.Errorf("response too large from %s (exceeds %d bytes)", urls[i], limit)
-					data = nil
-				}
-				var downloaded int64
-				if err == nil {
-					downloaded = int64(len(data))
-				}
-				budget.release(limit, downloaded)
-				results[i] = entryResult{data: data, err: err, finished: true}
-				if err != nil {
-					stop(err)
-				}
-			}
-		}()
-	}
-
-dispatch:
-	for i := range names {
-		if stopped() != nil {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			break dispatch
-		case jobs <- i:
-		}
-	}
-	close(jobs)
-	wg.Wait()
+	ctx = context.WithValue(ctx, fetchBudgetKey{}, &fetchBudget{})
 
 	var combined strings.Builder
-	for i, name := range names {
-		if !results[i].finished {
-			return nil, fmt.Errorf("failed to fetch entry %q: %w", name, stopped())
+	for start := 0; start < len(names); start += maxParallelEntryFetches {
+		if combined.Len() >= maxManifestSize {
+			return nil, errMergedManifestTooLarge
 		}
-		data, err := results[i].data, results[i].err
-		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				if reason := stopped(); reason != nil && !errors.Is(reason, context.Canceled) && !errors.Is(reason, context.DeadlineExceeded) {
-					err = reason
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("failed to fetch entry %q: %w", names[start], err)
+		}
+		end := start + maxParallelEntryFetches
+		if end > len(names) {
+			end = len(names)
+		}
+
+		type entryResult struct {
+			data []byte
+			err  error
+		}
+		results := make([]entryResult, end-start)
+		batchCtx, batchCancel := context.WithCancel(ctx)
+		var wg sync.WaitGroup
+		for j := range results {
+			wg.Add(1)
+			go func(j int) {
+				defer wg.Done()
+				url := urls[start+j]
+				data, err := fetch(batchCtx, url, maxManifestSize)
+				if err == nil && int64(len(data)) > maxManifestSize {
+					err = fmt.Errorf("response too large from %s (exceeds %d bytes)", url, maxManifestSize)
 				}
+				if err != nil {
+					data = nil
+					batchCancel()
+				}
+				results[j] = entryResult{data: data, err: err}
+			}(j)
+		}
+		wg.Wait()
+		batchCancel()
+
+		// Pick the first real fetch error in list order. Sibling fetches may
+		// report context.Canceled because this batch stopped them early.
+		var batchErr error
+		batchErrIdx := -1
+		for j := range results {
+			err := results[j].err
+			if err == nil {
+				continue
 			}
-			return nil, fmt.Errorf("failed to fetch entry %q: %w", name, err)
+			if errors.Is(err, errMergedManifestTooLarge) {
+				return nil, errMergedManifestTooLarge
+			}
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				if ctx.Err() != nil {
+					batchErr, batchErrIdx = ctx.Err(), j
+					break
+				}
+				continue
+			}
+			if batchErr == nil {
+				batchErr, batchErrIdx = err, j
+			}
 		}
-		if err := validateEntryFile(name, urls[i], data); err != nil {
-			return nil, err
+		if batchErr != nil {
+			return nil, fmt.Errorf("failed to fetch entry %q: %w", names[start+batchErrIdx], batchErr)
 		}
-		trimmed := bytes.TrimRight(data, "\r\n")
-		if combined.Len()+len(trimmed)+1 > maxManifestSize {
-			return nil, fmt.Errorf("merged manifest exceeds %d bytes", maxManifestSize)
+
+		for j := range results {
+			name := names[start+j]
+			data, err := results[j].data, results[j].err
+			if err != nil {
+				return nil, fmt.Errorf("failed to fetch entry %q: %w", name, err)
+			}
+			if err := validateEntryFile(name, urls[start+j], data); err != nil {
+				return nil, err
+			}
+			trimmed := bytes.TrimRight(data, "\r\n")
+			if combined.Len()+len(trimmed)+1 > maxManifestSize {
+				return nil, errMergedManifestTooLarge
+			}
+			combined.Write(trimmed)
+			combined.WriteByte('\n')
+			results[j].data = nil
 		}
-		combined.Write(trimmed)
-		combined.WriteByte('\n')
 	}
 	return []byte(combined.String()), nil
 }
@@ -914,7 +922,11 @@ func fetchBytesWithContext(ctx context.Context, rawURL string, timeout time.Dura
 	// extra byte so an exactly-maxSize body is accepted while a larger one is
 	// detected as oversized (a plain LimitReader(maxSize) would make the two
 	// indistinguishable and reject valid max-size responses).
-	limitedReader := io.LimitReader(resp.Body, maxSize+1)
+	var bodyReader io.Reader = resp.Body
+	if budget := budgetFromContext(ctx); budget != nil {
+		bodyReader = &budgetReader{r: resp.Body, budget: budget}
+	}
+	limitedReader := io.LimitReader(bodyReader, maxSize+1)
 	body, err := io.ReadAll(limitedReader)
 	if err != nil {
 		return nil, "", err

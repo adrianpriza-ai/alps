@@ -979,6 +979,40 @@ func TestBuildManifestFromEntryListEnforcesCumulativeSizeCap(t *testing.T) {
 	}
 }
 
+// TestBuildManifestFromEntryListAllowsEntryLargerThanShare verifies that a
+// single valid entry can use more than one worker's share of maxManifestSize.
+// The cumulative limit must not turn into a smaller per-entry limit.
+func TestBuildManifestFromEntryListAllowsEntryLargerThanShare(t *testing.T) {
+	names := make([]string, maxParallelEntryFetches+1)
+	for i := range names {
+		names[i] = fmt.Sprintf("pkg%d", i)
+	}
+	big := names[0]
+	bigBody := []byte("[" + big + "]\n" + strings.Repeat("# x\n", 2*1024*1024/4))
+	fetch := func(_ context.Context, u string, maxSize int64) ([]byte, error) {
+		name := strings.TrimSuffix(path.Base(u), ".txt")
+		if name == big {
+			if int64(len(bigBody)) > maxSize {
+				return nil, fmt.Errorf("response too large from %s (exceeds %d bytes)", u, maxSize)
+			}
+			return bigBody, nil
+		}
+		return []byte("[" + name + "]\ndesc=small\n"), nil
+	}
+
+	combined, err := buildManifestFromEntryList("https://example.test/alps-more", names, fetch)
+	if err != nil {
+		t.Fatalf("buildManifestFromEntryList error: %v", err)
+	}
+	entries, err := Parse(combined)
+	if err != nil {
+		t.Fatalf("combined manifest did not parse: %v", err)
+	}
+	if len(entries) != len(names) || entries[big] == nil {
+		t.Errorf("got %d entries, want %d including %q", len(entries), len(names), big)
+	}
+}
+
 // TestBuildManifestFromEntryListMergeDeadline verifies that a slow mirror
 // cannot stall the whole merge past its overall deadline.
 func TestBuildManifestFromEntryListMergeDeadline(t *testing.T) {
