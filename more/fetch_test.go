@@ -712,9 +712,9 @@ func TestBuildManifestFromEntryList(t *testing.T) {
 
 	// An entry file must hold exactly one entry, starting with its own section.
 	for name, body := range map[string]string{
-		"two sections":       "[foo]\ndesc=Foo\n\n[bar]\ndesc=Bar\n",
-		"duplicate section":  "[foo]\ndesc=A\n\n[foo]\ndesc=B\n",
-		"leading junk":       "junk=1\n[foo]\ndesc=Foo\n",
+		"two sections":      "[foo]\ndesc=Foo\n\n[bar]\ndesc=Bar\n",
+		"duplicate section": "[foo]\ndesc=A\n\n[foo]\ndesc=B\n",
+		"leading junk":      "junk=1\n[foo]\ndesc=Foo\n",
 	} {
 		body := []byte(body)
 		bad := func(string) ([]byte, error) { return body, nil }
