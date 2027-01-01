@@ -38,11 +38,14 @@ func IsTermux() bool {
 		return false
 	}
 	prefix := os.Getenv("PREFIX")
-	if os.Getenv("TERMUX_VERSION") == "" && prefix != "/data/data/com.termux/files/usr" {
-		return false
-	}
 	if prefix == "" {
 		prefix = "/data/data/com.termux/files/usr"
+	}
+	prefix = filepath.Clean(prefix)
+	// Termux and its forks set PREFIX to <app data>/files/usr. The default
+	// prefix has this shape too, so one suffix check covers both.
+	if os.Getenv("TERMUX_VERSION") == "" && !strings.HasSuffix(prefix, "/files/usr") {
+		return false
 	}
 	info, err := os.Stat(prefix)
 	return err == nil && info.IsDir()
@@ -249,7 +252,7 @@ func TermuxPrefix() string {
 	if prefix == "" {
 		prefix = "/data/data/com.termux/files/usr"
 	}
-	return prefix
+	return filepath.Clean(prefix)
 }
 
 // MacOSPrefix returns the macOS installation prefix.

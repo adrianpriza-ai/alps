@@ -40,16 +40,31 @@ func TestAssetName(t *testing.T) {
 	}
 }
 
-func TestIsTermuxSkippedOnNonTermuxBuild(t *testing.T) {
+func TestNonTermuxHostDoesNotPickTermuxAsset(t *testing.T) {
 	if runtime.GOOS == "android" {
 		t.Skip("Termux check runs on Android builds")
 	}
-	t.Setenv("TERMUX_VERSION", "0.119.0")
-	if isTermux() {
-		t.Error("isTermux() = true on a non-Termux build")
+	// PREFIX exists but has no /files/usr suffix, and TERMUX_VERSION is unset.
+	t.Setenv("TERMUX_VERSION", "")
+	t.Setenv("PREFIX", t.TempDir())
+	if termuxDetected() {
+		t.Error("termuxDetected() = true without a Termux prefix")
 	}
 	if got, err := AssetName("android", "arm64"); err == nil || got != "" {
 		t.Errorf("AssetName(android, arm64) = %q, %v; want error on non-Termux build", got, err)
+	}
+	// The asset for the running platform must never be a Termux asset.
+	got, err := AssetName(runtime.GOOS, runtime.GOARCH)
+	if err != nil {
+		t.Skip(err)
+	}
+	if strings.HasPrefix(got, "alps-termux-") {
+		t.Errorf("AssetName(%s, %s) = %q, want non-Termux asset", runtime.GOOS, runtime.GOARCH, got)
+	}
+	// Spoofed Termux variables must not make the host choose a Termux asset.
+	t.Setenv("TERMUX_VERSION", "0.119.0")
+	if got, err := AssetName(runtime.GOOS, runtime.GOARCH); err == nil && strings.HasPrefix(got, "alps-termux-") {
+		t.Errorf("AssetName(%s, %s) = %q with spoofed Termux env, want non-Termux asset", runtime.GOOS, runtime.GOARCH, got)
 	}
 }
 

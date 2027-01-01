@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"os/user"
+	"runtime"
 	"strings"
 
 	"github.com/adrianpriza-ai/alps/platform"
@@ -156,6 +157,12 @@ func DecidePrivilege(args ...string) (*PrivilegeDecision, error) {
 			Reason:     "pkexec available (PolicyKit)",
 			Privileged: true,
 		}, nil
+	}
+
+	// Never use su on Android: unrooted phones fail or hang on it, and Termux
+	// returns above without escalation.
+	if runtime.GOOS == "android" {
+		return nil, fmt.Errorf("no privilege escalation available (root access is not available on Android)")
 	}
 
 	// su fallback — shell-escape each arg safely to prevent injection.

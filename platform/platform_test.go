@@ -261,6 +261,10 @@ func TestTermuxPrefix(t *testing.T) {
 	// Detection is gated on the prefix directory actually existing, so the
 	// cases that simulate a Termux environment point PREFIX at a real dir.
 	existingPrefix := t.TempDir()
+	forkPrefix := filepath.Join(existingPrefix, "files", "usr")
+	if err := os.MkdirAll(forkPrefix, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	tests := []struct {
 		name      string
 		termuxVer string
@@ -272,6 +276,8 @@ func TestTermuxPrefix(t *testing.T) {
 		{"TERMUX_VERSION but missing prefix dir", "0.119.0", "/nonexistent-alps-test-prefix", ""},
 		{"empty PREFIX defaults missing", "0.119.0", "", ""},
 		{"PREFIX only but missing dir", "", "/data/data/com.termux/files/usr", ""},
+		{"fork prefix without TERMUX_VERSION", "", forkPrefix, forkPrefix},
+		{"prefix with trailing slash", "", forkPrefix + "/", forkPrefix},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

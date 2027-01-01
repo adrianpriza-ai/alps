@@ -25,6 +25,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/adrianpriza-ai/alps/platform"
 	"github.com/adrianpriza-ai/alps/priv"
 )
 
@@ -44,8 +45,11 @@ var (
 		out, err := exec.CommandContext(ctx, name, args...).Output()
 		return string(out), err
 	}
-	lookPath       = exec.LookPath
-	termuxDetected = isTermux
+	lookPath = exec.LookPath
+	// termuxDetected reports whether the process runs in Termux. It uses the
+	// shared platform check so fork prefixes are detected the same way
+	// everywhere.
+	termuxDetected = platform.IsTermux
 	runCompletion  = generateCompletion
 	httpClient     = &http.Client{
 		Timeout: 10 * time.Minute,
@@ -96,31 +100,11 @@ func (u *Update) Available() bool {
 
 var tagRe = regexp.MustCompile(`^v[0-9][0-9A-Za-z.+-]*$`)
 
-// isTermux reports whether this process is a Termux build (GOOS=android)
-// running inside Termux. Other builds skip the Termux check, so environment
-// variables on a normal Linux host cannot make them choose a Termux asset.
-// platform.IsTermux also accepts Linux builds with Termux variables, so it
-// cannot be used for this asset choice.
-func isTermux() bool {
-	if runtime.GOOS != "android" {
-		return false
-	}
-	prefix := os.Getenv("PREFIX")
-	if os.Getenv("TERMUX_VERSION") == "" && prefix != "/data/data/com.termux/files/usr" {
-		return false
-	}
-	if prefix == "" {
-		prefix = "/data/data/com.termux/files/usr"
-	}
-	info, err := os.Stat(prefix)
-	return err == nil && info.IsDir()
-}
-
 // AssetName returns the release asset name for a GOOS/GOARCH pair.
 func AssetName(goos, goarch string) (string, error) {
 	// Termux binaries are built with GOOS=android. An Android userland
 	// outside Termux has no supported install path.
-	if goos == "android" && isTermux() {
+	if goos == "android" && termuxDetected() {
 		switch goarch {
 		case "arm64":
 			return "alps-termux-aarch64", nil
@@ -1165,7 +1149,7 @@ func completionTargets(exe string) []compTarget {
 	home := os.Getenv("HOME")
 	var bashDir, fishDir, zshDir string
 	switch {
-	case runtime.GOOS == "android" && isTermux():
+	case runtime.GOOS == "android" && termuxDetected():
 		prefix := os.Getenv("PREFIX")
 		if prefix == "" {
 			prefix = "/data/data/com.termux/files/usr"

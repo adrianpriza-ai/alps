@@ -144,11 +144,11 @@ func runPkg(subcmd string, args []string, cfg *config.Config) {
 		for _, p := range operands {
 			if _, ok := localPKGBUILDDir(p); ok && backend != "pacman" {
 				ui.Msg(cfg, ui.LevelError, "Local PKGBUILD builds are only supported with pacman on Arch Linux")
-				return
+				os.Exit(1)
 			}
 			if _, ok := localAPKBUILDDir(p); ok && backend != "apk" {
 				ui.Msg(cfg, ui.LevelError, "Local APKBUILD builds are only supported with apk on Alpine Linux")
-				return
+				os.Exit(1)
 			}
 		}
 	}
@@ -711,11 +711,11 @@ func runPacmanWithAURFallback(args []string, dryRun bool, cfg *config.Config) {
 		info, err := os.Stat(p)
 		if err != nil {
 			ui.Msgf(cfg, ui.LevelError, "package file not found: %s", p)
-			return
+			os.Exit(1)
 		}
 		if info.IsDir() {
 			ui.Msgf(cfg, ui.LevelError, "not a package file: %s", p)
-			return
+			os.Exit(1)
 		}
 	}
 
@@ -758,7 +758,9 @@ func runPacmanWithAURFallback(args []string, dryRun bool, cfg *config.Config) {
 	}
 
 	if len(repoPkgs) > 0 {
-		pacmanInstallRepoPkgs(repoPkgs, dryRun, noConfirm, flags.Force, cfg)
+		if !pacmanInstallRepoPkgs(repoPkgs, dryRun, noConfirm, flags.Force, cfg) {
+			os.Exit(1)
+		}
 	}
 	if len(filePkgs) > 0 {
 		if !pacmanInstallFilePkgs(filePkgs, dryRun, noConfirm, flags.Force, cfg) {
@@ -783,8 +785,8 @@ func runPacmanWithAURFallback(args []string, dryRun bool, cfg *config.Config) {
 	}
 }
 
-func pacmanInstallRepoPkgs(repoPkgs []string, dryRun, noConfirm, force bool, cfg *config.Config) {
-	pacmanInstallTargets("-S", repoPkgs, dryRun, noConfirm, force, cfg)
+func pacmanInstallRepoPkgs(repoPkgs []string, dryRun, noConfirm, force bool, cfg *config.Config) bool {
+	return pacmanInstallTargets("-S", repoPkgs, dryRun, noConfirm, force, cfg)
 }
 
 func pacmanInstallFilePkgs(filePkgs []string, dryRun, noConfirm, force bool, cfg *config.Config) bool {
