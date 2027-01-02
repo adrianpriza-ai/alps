@@ -638,16 +638,14 @@ func downloadFile(url, dst string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// Executable returns the path of the running binary with symlinks resolved.
-// Capture it before an update replaces the file: on Linux os.Executable can
-// point to the deleted old binary after the replace.
+// Executable returns the path of the running binary without resolving
+// symlinks. Capture it before an update replaces the file: on Linux
+// os.Executable can point to the deleted old binary after the replace, and a
+// stable symlink path keeps pointing to the new binary after a package update.
 func Executable() (string, error) {
 	exe, err := executablePath()
 	if err != nil {
-		return "", err
-	}
-	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
-		exe = resolved
+		return "", fmt.Errorf("cannot find current executable: %w", err)
 	}
 	return exe, nil
 }
@@ -659,7 +657,10 @@ func (u *Update) Apply() error {
 	}
 	exe, err := Executable()
 	if err != nil {
-		return fmt.Errorf("cannot find current executable: %w", err)
+		return err
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
 	}
 
 	tmp, err := os.CreateTemp("", "alps-selfupdate-*")
