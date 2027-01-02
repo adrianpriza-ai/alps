@@ -267,6 +267,14 @@ esac
 	if string(got) != apkbuild {
 		t.Errorf("APKBUILD content mismatch")
 	}
+	// The verified binary stays in the build dir so abuild reuses it.
+	got, err = os.ReadFile(filepath.Join(dir2, asset))
+	if err != nil {
+		t.Fatalf("verified asset missing from build dir: %v", err)
+	}
+	if string(got) != string(binary) {
+		t.Errorf("verified asset content mismatch")
+	}
 
 	buildFileSources["pacman"] = []string{srv.URL + "/BADPKGBUILD"}
 	if _, err := FetchBuildFile(upd, "pacman"); err == nil {
@@ -324,6 +332,26 @@ func TestRefreshExtras(t *testing.T) {
 	check(".zsh/completion/_alps", "#compdef alps alps-pm")
 	if target, err := os.Readlink(filepath.Join(home, ".local/share/bash-completion/completions/alps-pm")); err != nil || target != "alps" {
 		t.Errorf("bash alps-pm symlink = %q, %v; want alps", target, err)
+	}
+}
+
+func TestIsSystemBinDir(t *testing.T) {
+	tests := []struct {
+		exe  string
+		want bool
+	}{
+		{"/usr/bin/alps", true},
+		{"/usr/local/bin/alps", true},
+		{"/bin/alps", true},
+		{"/sbin/alps", true},
+		{"/usr2/bin/alps", false},
+		{"/opt/alps", false},
+		{"/home/u/.local/bin/alps", false},
+	}
+	for _, tt := range tests {
+		if got := isSystemBinDir(tt.exe); got != tt.want {
+			t.Errorf("isSystemBinDir(%q) = %v, want %v", tt.exe, got, tt.want)
+		}
 	}
 }
 
@@ -438,6 +466,69 @@ func TestCheckAndApply(t *testing.T) {
 	}
 }
 
+func TestCheckFallbackToLatestRedirect(t *testing.T) {
+	assetName, err := AssetName(runtime.GOOS, runtime.GOARCH)
+	if err != nil {
+		t.Skip(err)
+	}
+	binary := []byte("#!/bin/sh\necho new alps\n")
+	sum := sha256.Sum256(binary)
+	sumsBody := fmt.Sprintf("%s  %s\n", hex.EncodeToString(sum[:]), assetName)
+	tagPath := "/adrianpriza-ai/alps/releases/tag/v9.9.9"
+	downloadBase := "/adrianpriza-ai/alps/releases/download"
+
+	var srv *httptest.Server
+	srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/down":
+			http.Error(w, "down", http.StatusInternalServerError)
+		case "/badtag":
+			_ = json.NewEncoder(w).Encode(Release{TagName: "not-a-tag"})
+		case "/adrianpriza-ai/alps/releases/latest":
+			http.Redirect(w, r, tagPath, http.StatusFound)
+		case "/badredirect":
+			http.Redirect(w, r, "/elsewhere/tag/v9.9.9", http.StatusFound)
+		case downloadBase + "/v9.9.9/SHA256SUMS":
+			_, _ = w.Write([]byte(sumsBody))
+		case downloadBase + "/v9.9.9/" + assetName:
+			_, _ = w.Write(binary)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	oldAPI, oldLatest, oldBase, oldClient := apiURL, latestURL, releaseDownloadBase, httpClient
+	defer func() { apiURL, latestURL, releaseDownloadBase, httpClient = oldAPI, oldLatest, oldBase, oldClient }()
+	httpClient = srv.Client()
+	latestURL = srv.URL + "/adrianpriza-ai/alps/releases/latest"
+	releaseDownloadBase = srv.URL + downloadBase
+
+	for _, apiPath := range []string{"/down", "/badtag"} {
+		apiURL = srv.URL + apiPath
+		upd, err := Check("v1.0.0")
+		if err != nil {
+			t.Fatalf("api=%s: %v", apiPath, err)
+		}
+		if upd.Latest != "v9.9.9" || !upd.Available() {
+			t.Errorf("api=%s: unexpected update info: %+v", apiPath, upd)
+		}
+		wantAsset := srv.URL + downloadBase + "/v9.9.9/" + assetName
+		if upd.AssetURL != wantAsset {
+			t.Errorf("api=%s: AssetURL = %q, want %q", apiPath, upd.AssetURL, wantAsset)
+		}
+		if want := hex.EncodeToString(sum[:]); upd.Checksum != want {
+			t.Errorf("api=%s: Checksum = %q, want %q", apiPath, upd.Checksum, want)
+		}
+	}
+
+	// A redirect to an unexpected location must return an error.
+	latestURL = srv.URL + "/badredirect"
+	if _, err := Check("v1.0.0"); err == nil {
+		t.Error("expected error for bad redirect location")
+	}
+}
+
 func TestApplyRejectsChecksumMismatch(t *testing.T) {
 	assetName, err := AssetName(runtime.GOOS, runtime.GOARCH)
 	if err != nil {
@@ -471,5 +562,25 @@ func TestApplyRejectsChecksumMismatch(t *testing.T) {
 	got, _ := os.ReadFile(exe)
 	if string(got) != "old" {
 		t.Errorf("binary was modified on mismatch: %q", got)
+	}
+}
+
+func TestVerifyInstalledAt(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script binary")
+	}
+	exe := filepath.Join(t.TempDir(), "alps")
+	if err := os.WriteFile(exe, []byte("#!/bin/sh\necho 'alps v2.0.0'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyInstalledAt(exe, "v2.0.0"); err != nil {
+		t.Errorf("unexpected error: %v", err)
+	}
+	err := VerifyInstalledAt(exe, "v3.0.0")
+	if err == nil {
+		t.Fatal("expected error for old installed version")
+	}
+	if !strings.Contains(err.Error(), "installed alps is still v2.0.0") {
+		t.Errorf("unexpected error text: %v", err)
 	}
 }

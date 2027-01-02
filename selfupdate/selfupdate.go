@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,6 +36,10 @@ const (
 
 var (
 	apiURL = "https://api.github.com/repos/" + releaseRepo + "/releases/latest"
+	// latestURL is the release page. GitHub redirects it to
+	// /<repo>/releases/tag/<tag>. It is the fallback when the API fails.
+	latestURL           = "https://github.com/" + releaseRepo + "/releases/latest"
+	releaseDownloadBase = "https://github.com/" + releaseRepo + "/releases/download"
 
 	// executablePath, queryCmd, lookPath, termuxDetected and runCompletion
 	// are variables so tests can substitute them.
@@ -483,23 +488,27 @@ func fetchBytes(url string, limit int64) ([]byte, error) {
 }
 
 // Check queries the latest GitHub release and resolves the asset and checksum
-// for the current platform.
+// for the current platform. When the GitHub API fails or returns a bad tag, it
+// falls back to the github.com releases/latest redirect, like install.sh.
 func Check(current string) (*Update, error) {
-	data, err := fetchBytes(apiURL, maxAPIBytes)
-	if err != nil {
-		return nil, fmt.Errorf("failed to query latest release: %w", err)
-	}
-	var rel Release
-	if err := json.Unmarshal(data, &rel); err != nil {
-		return nil, fmt.Errorf("invalid release metadata: %w", err)
-	}
-	if !tagRe.MatchString(rel.TagName) {
-		return nil, fmt.Errorf("unexpected release tag %q", rel.TagName)
-	}
-
 	assetName, err := AssetName(runtime.GOOS, runtime.GOARCH)
 	if err != nil {
 		return nil, err
+	}
+
+	rel, apiErr := fetchReleaseMetadata()
+	if apiErr != nil {
+		tag, err := latestTagFromRedirect()
+		if err != nil {
+			return nil, fmt.Errorf("failed to query latest release: %v; fallback failed: %w", apiErr, err)
+		}
+		rel = Release{
+			TagName: tag,
+			Assets: []Asset{
+				{Name: assetName, URL: releaseDownloadBase + "/" + tag + "/" + assetName},
+				{Name: "SHA256SUMS", URL: releaseDownloadBase + "/" + tag + "/SHA256SUMS"},
+			},
+		}
 	}
 
 	var assetURL, sumsURL string
@@ -535,6 +544,60 @@ func Check(current string) (*Update, error) {
 		Checksum:   want,
 		checksumOK: true,
 	}, nil
+}
+
+// fetchReleaseMetadata reads the release JSON from the GitHub API and checks
+// that it has a valid tag.
+func fetchReleaseMetadata() (Release, error) {
+	var rel Release
+	data, err := fetchBytes(apiURL, maxAPIBytes)
+	if err != nil {
+		return rel, fmt.Errorf("failed to query latest release: %w", err)
+	}
+	if err := json.Unmarshal(data, &rel); err != nil {
+		return rel, fmt.Errorf("invalid release metadata: %w", err)
+	}
+	if !tagRe.MatchString(rel.TagName) {
+		return rel, fmt.Errorf("unexpected release tag %q", rel.TagName)
+	}
+	return rel, nil
+}
+
+// latestTagFromRedirect asks github.com for releases/latest without following
+// the redirect, then reads the tag from the Location header.
+func latestTagFromRedirect() (string, error) {
+	c := *httpClient
+	c.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	resp, err := c.Get(latestURL)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 300 || resp.StatusCode > 399 {
+		return "", fmt.Errorf("unexpected HTTP %d from %s", resp.StatusCode, latestURL)
+	}
+	loc, err := resp.Location()
+	if err != nil {
+		return "", fmt.Errorf("no redirect location from %s", latestURL)
+	}
+	if err := requireHTTPS(loc.String()); err != nil {
+		return "", err
+	}
+	base, err := url.Parse(latestURL)
+	if err != nil || !strings.EqualFold(loc.Host, base.Host) {
+		return "", fmt.Errorf("refusing redirect to %s", loc.Redacted())
+	}
+	prefix := "/" + releaseRepo + "/releases/tag/"
+	if !strings.HasPrefix(loc.Path, prefix) {
+		return "", fmt.Errorf("unexpected redirect location %s", loc.Redacted())
+	}
+	tag := strings.TrimPrefix(loc.Path, prefix)
+	if strings.Contains(tag, "/") || !tagRe.MatchString(tag) {
+		return "", fmt.Errorf("unexpected release tag %q", tag)
+	}
+	return tag, nil
 }
 
 func downloadFile(url, dst string) (string, error) {
@@ -575,17 +638,28 @@ func downloadFile(url, dst string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+// Executable returns the path of the running binary with symlinks resolved.
+// Capture it before an update replaces the file: on Linux os.Executable can
+// point to the deleted old binary after the replace.
+func Executable() (string, error) {
+	exe, err := executablePath()
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	return exe, nil
+}
+
 // Apply downloads the verified binary and replaces the running executable.
 func (u *Update) Apply() error {
 	if !u.checksumOK || u.Checksum == "" {
 		return fmt.Errorf("no checksum recorded for %s", u.AssetName)
 	}
-	exe, err := executablePath()
+	exe, err := Executable()
 	if err != nil {
 		return fmt.Errorf("cannot find current executable: %w", err)
-	}
-	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
-		exe = resolved
 	}
 
 	tmp, err := os.CreateTemp("", "alps-selfupdate-*")
@@ -720,28 +794,34 @@ func FetchBuildFile(u *Update, manager string) (string, error) {
 		return "", fmt.Errorf("could not download %s build file: %w", manager, lastErr)
 	}
 
+	dir, err := os.MkdirTemp("", "alps-selfupdate-"+manager+"-*")
+	if err != nil {
+		return "", err
+	}
 	name := "PKGBUILD"
 	switch manager {
 	case "pacman":
 		if err := validatePKGBUILD(data, u); err != nil {
+			os.RemoveAll(dir)
 			return "", err
 		}
 	case "apk":
 		name = "APKBUILD"
-		sha512Hex, err := verifyAssetSHA512(u)
+		if u.AssetName == "" || strings.ContainsAny(u.AssetName, `/\`) {
+			os.RemoveAll(dir)
+			return "", fmt.Errorf("invalid asset name %q", u.AssetName)
+		}
+		// Keep the verified binary in the build directory so abuild finds
+		// it in SRCDEST and does not download it again.
+		sha512Hex, err := verifyAssetSHA512(u, filepath.Join(dir, u.AssetName))
 		if err != nil {
+			os.RemoveAll(dir)
 			return "", err
 		}
 		if err := validateAPKBUILD(data, u, sha512Hex); err != nil {
+			os.RemoveAll(dir)
 			return "", err
 		}
-	default:
-		return "", fmt.Errorf("no package build support for %s", manager)
-	}
-
-	dir, err := os.MkdirTemp("", "alps-selfupdate-"+manager+"-*")
-	if err != nil {
-		return "", err
 	}
 	if err := os.WriteFile(filepath.Join(dir, name), data, 0o644); err != nil {
 		os.RemoveAll(dir)
@@ -750,24 +830,18 @@ func FetchBuildFile(u *Update, manager string) (string, error) {
 	return dir, nil
 }
 
-// verifyAssetSHA512 downloads the release asset, checks its SHA-256 against
-// the value from SHA256SUMS, and returns its SHA-512 hex digest.
-func verifyAssetSHA512(u *Update) (string, error) {
-	tmp, err := os.CreateTemp("", "alps-selfupdate-verify-*")
-	if err != nil {
-		return "", err
-	}
-	tmpPath := tmp.Name()
-	tmp.Close()
-	defer os.Remove(tmpPath)
-	got, err := downloadFile(u.AssetURL, tmpPath)
+// verifyAssetSHA512 downloads the release asset to dest, checks its SHA-256
+// against the value from SHA256SUMS, and returns its SHA-512 hex digest.
+// The caller removes the build directory on error.
+func verifyAssetSHA512(u *Update, dest string) (string, error) {
+	got, err := downloadFile(u.AssetURL, dest)
 	if err != nil {
 		return "", fmt.Errorf("download failed: %w", err)
 	}
 	if subtle.ConstantTimeCompare([]byte(got), []byte(u.Checksum)) != 1 {
 		return "", fmt.Errorf("checksum mismatch for %s: got %s, want %s", u.AssetName, got, u.Checksum)
 	}
-	f, err := os.Open(tmpPath)
+	f, err := os.Open(dest)
 	if err != nil {
 		return "", err
 	}
@@ -1145,6 +1219,18 @@ func completionFileName(shell string) string {
 	return "alps"
 }
 
+// isSystemBinDir reports whether exe is installed in a system-wide location,
+// such as /usr/bin, /usr/local/bin or /bin. install.sh installs system
+// binaries to /usr/local/bin.
+func isSystemBinDir(exe string) bool {
+	for _, dir := range []string{"/usr/", "/bin/", "/sbin/"} {
+		if strings.HasPrefix(exe, dir) {
+			return true
+		}
+	}
+	return false
+}
+
 func completionTargets(exe string) []compTarget {
 	home := os.Getenv("HOME")
 	var bashDir, fishDir, zshDir string
@@ -1157,11 +1243,11 @@ func completionTargets(exe string) []compTarget {
 		bashDir = filepath.Join(prefix, "share", "bash-completion", "completions")
 		fishDir = filepath.Join(prefix, "share", "fish", "vendor_completions.d")
 		zshDir = filepath.Join(prefix, "share", "zsh", "site-functions")
-	case runtime.GOOS == "darwin" && (strings.HasPrefix(exe, "/usr/local/") || strings.HasPrefix(exe, "/opt/")):
+	case runtime.GOOS == "darwin":
 		bashDir = filepath.Join(home, ".bash_completion.d")
 		fishDir = filepath.Join(home, ".config", "fish", "completions")
 		zshDir = "/usr/local/share/zsh/site-functions"
-	case strings.HasPrefix(exe, "/usr/") || strings.HasPrefix(exe, "/bin/") || strings.HasPrefix(exe, "/sbin/"):
+	case isSystemBinDir(exe):
 		bashDir = "/usr/share/bash-completion/completions"
 		fishDir = "/usr/share/fish/vendor_completions.d"
 		zshDir = "/usr/share/zsh/site-functions"
@@ -1319,12 +1405,7 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 
 func (b *limitedBuffer) Bytes() []byte { return b.buf.Bytes() }
 
-// InstalledVersion runs the installed binary and returns its version tag.
-func InstalledVersion() (string, error) {
-	exe, err := executablePath()
-	if err != nil {
-		return "", err
-	}
+func installedVersionAt(exe string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, exe, "version").Output()
@@ -1340,9 +1421,14 @@ var (
 	versionTokenRe = regexp.MustCompile(`v[0-9][0-9A-Za-z.+-]*`)
 )
 
-// VerifyInstalled checks that the installed binary reports at least latest.
-func VerifyInstalled(latest string) error {
-	v, err := InstalledVersion()
+// VerifyInstalledAt checks that the binary at exe reports at least latest.
+// Use it after an update, where the running process can still point to the
+// old deleted file.
+func VerifyInstalledAt(exe, latest string) error {
+	if exe == "" {
+		return fmt.Errorf("no install path for the updated binary")
+	}
+	v, err := installedVersionAt(exe)
 	if err != nil {
 		return err
 	}
@@ -1350,7 +1436,7 @@ func VerifyInstalled(latest string) error {
 		return fmt.Errorf("could not read the installed alps version; check the update result")
 	}
 	if CompareVersions(latest, v) > 0 {
-		return fmt.Errorf("package manager finished, but installed alps is still %s (expected %s); its repository may not have the new release yet", v, latest)
+		return fmt.Errorf("installed alps is still %s (expected %s); check the update result", v, latest)
 	}
 	return nil
 }

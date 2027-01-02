@@ -329,7 +329,7 @@ func TestAbuildCommandFlags(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("non-root args path not reachable as root")
 	}
-	cmd, err := abuildCommand("/tmp/pkg", "/tmp/dest")
+	cmd, err := abuildCommand("/tmp/pkg", "/tmp/dest", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -339,6 +339,17 @@ func TestAbuildCommandFlags(t *testing.T) {
 	}
 	if cmd.Dir != "/tmp/pkg" {
 		t.Errorf("abuild dir = %q, want /tmp/pkg", cmd.Dir)
+	}
+	if cmd.Env != nil {
+		t.Errorf("abuild env = %v, want nil without SRCDEST", cmd.Env)
+	}
+
+	cmd, err = abuildCommand("/tmp/pkg", "/tmp/dest", "/tmp/pkg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(cmd.Env, "SRCDEST=/tmp/pkg") {
+		t.Errorf("abuild env = %v, want SRCDEST=/tmp/pkg", cmd.Env)
 	}
 }
 

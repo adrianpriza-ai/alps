@@ -359,11 +359,18 @@ func chownToUser(path, name string) error {
 // root, so when alps itself runs under sudo or doas, the build drops back to
 // the invoking user. -r installs missing build dependencies, and -P keeps the
 // built packages in dest so only fresh output is installed.
-func abuildCommand(dir, dest string) (*exec.Cmd, error) {
+// srcDest sets abuild's SRCDEST when it is not empty. The self-update path
+// uses it to point abuild at the directory that holds the verified release
+// binary, so abuild reuses it instead of downloading it again. Under sudo
+// and doas the variable goes through env, because sudo resets the environment.
+func abuildCommand(dir, dest, srcDest string) (*exec.Cmd, error) {
 	args := []string{"-r", "-P", dest}
 	var cmd *exec.Cmd
 	if os.Geteuid() != 0 {
 		cmd = exec.Command("abuild", args...)
+		if srcDest != "" {
+			cmd.Env = withEnv(os.Environ(), "SRCDEST", srcDest)
+		}
 	} else {
 		u, viaDoas := invokingUser()
 		if u == "" {
@@ -374,20 +381,42 @@ func abuildCommand(dir, dest string) (*exec.Cmd, error) {
 		if err := chownToUser(dest, u); err != nil {
 			return nil, fmt.Errorf("could not give output directory to %s: %w", u, err)
 		}
+		prog := []string{"abuild"}
+		if srcDest != "" {
+			prog = []string{"env", "SRCDEST=" + srcDest, "abuild"}
+		}
 		if viaDoas {
-			cmd = exec.Command("doas", append([]string{"-u", u, "--", "abuild"}, args...)...)
+			cmd = exec.Command("doas", append(append([]string{"-u", u, "--"}, prog...), args...)...)
 		} else {
-			cmd = exec.Command("sudo", append([]string{"-u", u, "-H", "--", "abuild"}, args...)...)
+			cmd = exec.Command("sudo", append(append([]string{"-u", u, "-H", "--"}, prog...), args...)...)
 		}
 	}
 	cmd.Dir = dir
 	return cmd, nil
 }
 
+// withEnv returns env with key set to val, replacing any earlier entry.
+func withEnv(env []string, key, val string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env)+1)
+	for _, e := range env {
+		if !strings.HasPrefix(e, prefix) {
+			out = append(out, e)
+		}
+	}
+	return append(out, prefix+val)
+}
+
 // buildLocalAPKBUILD builds an APKBUILD with abuild and installs the .apk
 // packages it produces. abuild runs APKBUILD shell code and may install build
 // dependencies through sudo, so the review prompt comes before the build.
 func buildLocalAPKBUILD(dir string, cfg *config.Config, f pack.Flags) bool {
+	return buildLocalAPKBUILDWithSource(dir, "", cfg, f)
+}
+
+// buildLocalAPKBUILDWithSource is buildLocalAPKBUILD with an optional
+// abuild SRCDEST directory.
+func buildLocalAPKBUILDWithSource(dir, srcDest string, cfg *config.Config, f pack.Flags) bool {
 	if f.DryRun {
 		ui.Msgf(cfg, ui.LevelWarn, "DRY-RUN: would build local APKBUILD in %s", dir)
 		return true
@@ -418,7 +447,7 @@ func buildLocalAPKBUILD(dir string, cfg *config.Config, f pack.Flags) bool {
 	}
 	defer os.RemoveAll(dest)
 
-	cmd, err := abuildCommand(dir, dest)
+	cmd, err := abuildCommand(dir, dest, srcDest)
 	if err != nil {
 		ui.Msgf(cfg, ui.LevelError, "%v", err)
 		return false
@@ -1218,6 +1247,13 @@ func runSelfUpdate(args []string, cfg *config.Config) {
 
 	ui.Msgf(cfg, ui.LevelInfo, "Update available: %s -> %s", upd.Current, upd.Latest)
 	install := selfupdate.Detect()
+	// Resolve the binary path now. After the update, os.Executable can point
+	// to the deleted old file on Linux.
+	installPath, err := selfupdate.Executable()
+	if err != nil {
+		ui.Msgf(cfg, ui.LevelError, "cannot find current executable: %v", err)
+		os.Exit(1)
+	}
 	switch install.Kind {
 	case selfupdate.InstallManager:
 		if len(install.Steps) == 0 {
@@ -1235,7 +1271,7 @@ func runSelfUpdate(args []string, cfg *config.Config) {
 			ui.Msgf(cfg, ui.LevelError, "self-update failed: %v", err)
 			os.Exit(1)
 		}
-		if err := selfupdate.VerifyInstalled(upd.Latest); err != nil {
+		if err := selfupdate.VerifyInstalledAt(installPath, upd.Latest); err != nil {
 			ui.Msgf(cfg, ui.LevelWarn, "%v", err)
 			os.Exit(1)
 		}
@@ -1251,7 +1287,7 @@ func runSelfUpdate(args []string, cfg *config.Config) {
 			ui.Msgf(cfg, ui.LevelError, "self-update failed: %v", err)
 			os.Exit(1)
 		}
-		if err := selfupdate.VerifyInstalled(upd.Latest); err != nil {
+		if err := selfupdate.VerifyInstalledAt(installPath, upd.Latest); err != nil {
 			ui.Msgf(cfg, ui.LevelWarn, "%v", err)
 			os.Exit(1)
 		}
@@ -1267,6 +1303,10 @@ func runSelfUpdate(args []string, cfg *config.Config) {
 	ui.Msgf(cfg, ui.LevelInfo, "Downloading %s and verifying SHA-256...", upd.AssetName)
 	if err := upd.Apply(); err != nil {
 		ui.Msgf(cfg, ui.LevelError, "self-update failed: %v", err)
+		os.Exit(1)
+	}
+	if err := selfupdate.VerifyInstalledAt(installPath, upd.Latest); err != nil {
+		ui.Msgf(cfg, ui.LevelWarn, "%v", err)
 		os.Exit(1)
 	}
 	if err := selfupdate.RefreshExtras(); err != nil {
@@ -1297,7 +1337,9 @@ func rebuildLocalPackage(upd *selfupdate.Update, install selfupdate.Install, cfg
 			return err
 		}
 	case "apk":
-		if !buildLocalAPKBUILD(dir, cfg, pack.Flags{NoConfirm: true}) {
+		// dir holds the verified binary, so abuild uses it as SRCDEST
+		// and does not download it again.
+		if !buildLocalAPKBUILDWithSource(dir, dir, cfg, pack.Flags{NoConfirm: true}) {
 			return fmt.Errorf("%s package build failed", install.Manager)
 		}
 	}
