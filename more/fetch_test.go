@@ -1013,6 +1013,70 @@ func TestBuildManifestFromEntryListAllowsEntryLargerThanShare(t *testing.T) {
 	}
 }
 
+// TestBuildManifestFromEntryListCapCountsStoredSize verifies that the size
+// cap counts the bytes stored after trimming trailing CR/LF and appending one
+// newline. A raw entry may exceed maxManifestSize because of trailing CR/LF
+// while its stored size stays within the limit; one stored byte over must fail.
+func TestBuildManifestFromEntryListCapCountsStoredSize(t *testing.T) {
+	entryWithStoredSize := func(name string, stored int) []byte {
+		trimmedLen := stored - 1 // merge appends one newline
+		header := "[" + name + "]\n"
+		var b strings.Builder
+		b.Grow(trimmedLen + 4)
+		b.WriteString(header)
+		remaining := trimmedLen - len(header)
+		lines := (remaining - 1) / 2
+		b.WriteString(strings.Repeat("#\n", lines))
+		b.WriteString(strings.Repeat("#", remaining-2*lines))
+		b.WriteString("\r\n\r\n")
+		return []byte(b.String())
+	}
+
+	for _, tc := range []struct {
+		name    string
+		stored  int
+		wantErr bool
+	}{
+		{"stored size equals cap despite trailing CRLF", maxManifestSize, false},
+		{"stored size one byte over cap", maxManifestSize + 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := entryWithStoredSize("foo", tc.stored)
+			if len(body) <= maxManifestSize {
+				t.Fatalf("fixture raw size = %d, want over cap %d", len(body), maxManifestSize)
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Write(body)
+			}))
+			defer srv.Close()
+
+			oldAllowed := forgeHostAllowed
+			forgeHostAllowed = func(u string) bool {
+				parsed, err := url.Parse(u)
+				return err == nil && parsed.Host == srv.Listener.Addr().String()
+			}
+			t.Cleanup(func() { forgeHostAllowed = oldAllowed })
+
+			combined, err := buildManifestFromEntryList(srv.URL+"/alps-more", []string{"foo"}, downloadEntryWithLimit)
+			if tc.wantErr {
+				if !errors.Is(err, errMergedManifestTooLarge) {
+					t.Fatalf("error = %v, want errMergedManifestTooLarge", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("buildManifestFromEntryList error: %v", err)
+			}
+			if len(combined) != maxManifestSize {
+				t.Fatalf("combined size = %d, want %d", len(combined), maxManifestSize)
+			}
+			if entries, err := Parse(combined); err != nil || entries["foo"] == nil {
+				t.Fatalf("combined manifest invalid: entries=%v err=%v", entries, err)
+			}
+		})
+	}
+}
+
 // TestBuildManifestFromEntryListMergeDeadline verifies that a slow mirror
 // cannot stall the whole merge past its overall deadline.
 func TestBuildManifestFromEntryListMergeDeadline(t *testing.T) {

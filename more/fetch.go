@@ -398,33 +398,23 @@ const maxParallelEntryFetches = 8
 
 var errMergedManifestTooLarge = fmt.Errorf("merged manifest exceeds %d bytes", maxManifestSize)
 
-// fetchBudget bounds the bytes read from all entry responses of one merge to
-// maxManifestSize (+1 to distinguish an exact-size body from an oversized one).
-// The merge stores it in the request context, so concurrent entry fetches draw
-// from one shared limit as they read instead of downloading whole files first.
+// fetchBudget bounds the stored bytes produced from all entry responses of one
+// merge to maxManifestSize. The merge stores it in the request context, so
+// concurrent entry fetches draw from one shared limit as they read instead of
+// downloading whole files first.
 type fetchBudget struct {
 	mu    sync.Mutex
 	total int64
 }
 
-func (b *fetchBudget) reserveRead(want int64) (int64, error) {
+func (b *fetchBudget) charge(want int64) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	remaining := int64(maxManifestSize) + 1 - b.total
-	if remaining <= 0 {
-		return 0, errMergedManifestTooLarge
-	}
-	if want > remaining {
-		want = remaining
+	if want > int64(maxManifestSize)-b.total {
+		return errMergedManifestTooLarge
 	}
 	b.total += want
-	return want, nil
-}
-
-func (b *fetchBudget) releaseUnused(reserved, used int64) {
-	b.mu.Lock()
-	b.total -= reserved - used
-	b.mu.Unlock()
+	return nil
 }
 
 type fetchBudgetKey struct{}
@@ -434,24 +424,101 @@ func budgetFromContext(ctx context.Context) *fetchBudget {
 	return b
 }
 
-// budgetReader charges each read to the shared fetchBudget before reading, so
-// parallel entry fetches cannot together read more than maxManifestSize.
+// budgetReader turns one entry response into the exact bytes the merge stores:
+// trailing CR/LF are removed and one newline is appended. It charges only
+// those stored bytes to the shared fetchBudget, so trailing CR/LF does not
+// consume the merged manifest size cap or get held in memory.
 type budgetReader struct {
 	r      io.Reader
 	budget *fetchBudget
+
+	scratch         []byte
+	pending         []byte
+	pendingOverflow bool
+	out             []byte
+	rawErr          error
+	sawData         bool
+	done            bool
 }
 
 func (r *budgetReader) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	allowed, err := r.budget.reserveRead(int64(len(p)))
-	if err != nil {
-		return 0, err
+	for len(r.out) == 0 {
+		if r.done {
+			if r.rawErr != nil {
+				err := r.rawErr
+				r.rawErr = nil
+				return 0, err
+			}
+			return 0, io.EOF
+		}
+		if r.scratch == nil {
+			r.scratch = make([]byte, 32*1024)
+		}
+		n, readErr := r.r.Read(r.scratch)
+		if n > 0 {
+			r.sawData = true
+			if err := r.accept(r.scratch[:n]); err != nil {
+				r.done = true
+				return 0, err
+			}
+		}
+		if readErr != nil {
+			r.done = true
+			if errors.Is(readErr, io.EOF) {
+				if err := r.finish(); err != nil {
+					return 0, err
+				}
+			} else {
+				r.rawErr = readErr
+			}
+		}
 	}
-	n, readErr := r.r.Read(p[:allowed])
-	r.budget.releaseUnused(allowed, int64(n))
-	return n, readErr
+	n := copy(p, r.out)
+	r.out = r.out[n:]
+	return n, nil
+}
+
+// accept emits the part of chunk that is confirmed not to be trailing CR/LF
+// and keeps the final CR/LF run pending until a later byte or EOF decides
+// whether it is stored.
+func (r *budgetReader) accept(chunk []byte) error {
+	end := len(chunk)
+	for end > 0 && (chunk[end-1] == '\r' || chunk[end-1] == '\n') {
+		end--
+	}
+	if end == 0 {
+		if r.pendingOverflow || len(r.pending)+len(chunk) > maxManifestSize {
+			r.pendingOverflow = true
+			r.pending = nil
+			return nil
+		}
+		r.pending = append(r.pending, chunk...)
+		return nil
+	}
+	if r.pendingOverflow {
+		return errMergedManifestTooLarge
+	}
+	if err := r.budget.charge(int64(len(r.pending) + end)); err != nil {
+		return err
+	}
+	r.out = append(r.out, r.pending...)
+	r.out = append(r.out, chunk[:end]...)
+	r.pending = append(r.pending[:0], chunk[end:]...)
+	return nil
+}
+
+func (r *budgetReader) finish() error {
+	if !r.sawData {
+		return nil
+	}
+	if err := r.budget.charge(1); err != nil {
+		return err
+	}
+	r.out = append(r.out, '\n')
+	return nil
 }
 
 // buildManifestFromEntryList downloads each listed /entry/<name>.txt in
