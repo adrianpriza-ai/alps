@@ -488,6 +488,10 @@ func TestCheckFallbackToLatestRedirect(t *testing.T) {
 			http.Redirect(w, r, tagPath, http.StatusFound)
 		case "/badredirect":
 			http.Redirect(w, r, "/elsewhere/tag/v9.9.9", http.StatusFound)
+		case "/insecure":
+			http.Redirect(w, r, "http://"+r.Host+tagPath, http.StatusFound)
+		case "/otherhost":
+			http.Redirect(w, r, "https://example.com"+tagPath, http.StatusFound)
 		case downloadBase + "/v9.9.9/SHA256SUMS":
 			_, _ = w.Write([]byte(sumsBody))
 		case downloadBase + "/v9.9.9/" + assetName:
@@ -523,9 +527,11 @@ func TestCheckFallbackToLatestRedirect(t *testing.T) {
 	}
 
 	// A redirect to an unexpected location must return an error.
-	latestURL = srv.URL + "/badredirect"
-	if _, err := Check("v1.0.0"); err == nil {
-		t.Error("expected error for bad redirect location")
+	for _, path := range []string{"/badredirect", "/insecure", "/otherhost"} {
+		latestURL = srv.URL + path
+		if _, err := Check("v1.0.0"); err == nil {
+			t.Errorf("path=%s: expected error for bad redirect location", path)
+		}
 	}
 }
 
