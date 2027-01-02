@@ -396,7 +396,16 @@ func parseEntryList(data []byte) ([]string, error) {
 // at the same time, so a long entry list does not open too many connections.
 const maxParallelEntryFetches = 8
 
-var errMergedManifestTooLarge = fmt.Errorf("merged manifest exceeds %d bytes", maxManifestSize)
+// maxEntryRawSize bounds the raw bytes read from one entry response,
+// including trailing CR/LF that the merge removes. It leaves 1 MiB above
+// maxManifestSize for trailing whitespace while stopping a server that streams
+// an unbounded CR/LF tail to EOF.
+const maxEntryRawSize = maxManifestSize + 1<<20
+
+var (
+	errMergedManifestTooLarge = fmt.Errorf("merged manifest exceeds %d bytes", maxManifestSize)
+	errEntryRawTooLarge       = fmt.Errorf("entry response exceeds %d raw bytes", maxEntryRawSize)
+)
 
 // fetchBudget bounds the stored bytes produced from all entry responses of one
 // merge to maxManifestSize. The merge stores it in the request context, so
@@ -432,6 +441,7 @@ type budgetReader struct {
 	r      io.Reader
 	budget *fetchBudget
 
+	raw             int64
 	scratch         []byte
 	pending         []byte
 	pendingOverflow bool
@@ -459,6 +469,11 @@ func (r *budgetReader) Read(p []byte) (int, error) {
 		}
 		n, readErr := r.r.Read(r.scratch)
 		if n > 0 {
+			r.raw += int64(n)
+			if r.raw > maxEntryRawSize {
+				r.done = true
+				return 0, errEntryRawTooLarge
+			}
 			r.sawData = true
 			if err := r.accept(r.scratch[:n]); err != nil {
 				r.done = true

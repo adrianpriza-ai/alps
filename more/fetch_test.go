@@ -1077,6 +1077,47 @@ func TestBuildManifestFromEntryListCapCountsStoredSize(t *testing.T) {
 	}
 }
 
+// TestBuildManifestFromEntryListRejectsLongRawCRLFTail verifies that a server
+// streaming an unbounded trailing CR/LF run is stopped by the raw-byte cap,
+// even though those bytes would be removed from the stored manifest.
+func TestBuildManifestFromEntryListRejectsLongRawCRLFTail(t *testing.T) {
+	const streamLimit = 4 * maxEntryRawSize
+	var served atomic.Int64
+	done := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		w.Write([]byte("[foo]\n"))
+		chunk := []byte(strings.Repeat("\r\n", 16*1024))
+		for served.Load() < streamLimit {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+			served.Add(int64(len(chunk)))
+		}
+	}))
+	defer srv.Close()
+
+	oldAllowed := forgeHostAllowed
+	forgeHostAllowed = func(u string) bool {
+		parsed, err := url.Parse(u)
+		return err == nil && parsed.Host == srv.Listener.Addr().String()
+	}
+	t.Cleanup(func() { forgeHostAllowed = oldAllowed })
+
+	_, err := buildManifestFromEntryList(srv.URL+"/alps-more", []string{"foo"}, downloadEntryWithLimit)
+	if !errors.Is(err, errEntryRawTooLarge) {
+		t.Fatalf("error = %v, want errEntryRawTooLarge", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server handler did not stop after the client rejected the response")
+	}
+	if got := served.Load(); got >= streamLimit {
+		t.Errorf("server streamed %d bytes, want it stopped before %d", got, streamLimit)
+	}
+}
+
 // TestBuildManifestFromEntryListMergeDeadline verifies that a slow mirror
 // cannot stall the whole merge past its overall deadline.
 func TestBuildManifestFromEntryListMergeDeadline(t *testing.T) {
